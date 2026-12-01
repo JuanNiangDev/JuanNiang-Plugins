@@ -28,3 +28,9 @@ configs:
     label: 排行榜人数
     description: /rank 排行榜最多显示的人数（如 "10"）
     default: "10"
+
+  - key: rank_name_mode
+    type: string
+    label: 榜单显示名称（nickname / card）
+    description: /rank 排行榜中用户显示名称来源：nickname = QQ 原昵称（默认）；card = 群名片（未设置群名片时自动回退原昵称）
+    default: "nickname"

@@ -5,7 +5,7 @@
 ## 简介
 
 - **作者**: JuanNiang-Neo
-- **版本**: 1.0.5
+- **版本**: 1.0.6
 
 ## 功能
 
@@ -30,6 +30,7 @@
 | score_range        | string | 每次签到随机获得的积分范围，默认 `1-10`          |
 | enable_quote       | bool   | 是否附带每日金句，默认 `true`                    |
 | rank_limit         | string | /rank 排行榜显示人数，默认 `10`                  |
+| rank_name_mode     | string | /rank 榜单显示名称：`nickname`（原昵称，默认）或 `card`（群名片，未设置时回退原昵称） |
 
 ## 语录库
 
