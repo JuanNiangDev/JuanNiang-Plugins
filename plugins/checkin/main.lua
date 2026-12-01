@@ -34,16 +34,156 @@ local function reply(event, text)
 end
 
 -- --------------------------------------------------------------------
--- 辅助函数：获取用户显示名称
+-- 辅助函数：字符串去首尾空白 & 规范化 QQ 号键（避免 Lua 5.1 科学计数法歧义）
 -- --------------------------------------------------------------------
-local function get_user_name(event)
-    if event.message_type == "group" then
-        local info = jn.onebot11.get_group_member_info(event.group_id, event.user_id)
-        if info then
-            return info.nickname and info.nickname ~= "" and info.nickname or tostring(event.user_id)
+local function trim(s)
+    if s == nil then return "" end
+    return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function norm_uid(uid)
+    local n = tonumber(uid)
+    if not n then return trim(uid) end
+    return string.format("%.0f", n)
+end
+
+-- --------------------------------------------------------------------
+-- 辅助函数：榜单名称模式（OneBot11 / go-cqhttp: nickname vs card）
+-- --------------------------------------------------------------------
+local MEMBER_CACHE_TTL = 60
+local member_cache = {}
+
+local function parse_rank_name_mode(raw)
+    local v = trim(raw):lower()
+    if v == "card" or v == "group_card" or v == "remark" or v == "群名片" or v == "名片" or v == "true" or v == "1" then
+        return "card"
+    end
+    return "nickname"
+end
+
+local function pick_display_name(mode, card, nickname, fallback)
+    local c = trim(card)
+    local n = trim(nickname)
+    if mode == "card" then
+        if c ~= "" then return c end
+        if n ~= "" then return n end
+    else
+        if n ~= "" then return n end
+        if c ~= "" then return c end
+    end
+    return trim(fallback)
+end
+
+local function upsert_member_cache(group_id, uid, nickname, card)
+    local gid = tonumber(group_id) or 0
+    if gid <= 0 then return end
+    local entry = member_cache[norm_uid(gid)]
+    if type(entry) ~= "table" or type(entry.members) ~= "table" then return end
+    local k = norm_uid(uid)
+    if k == "" then return end
+    entry.members[k] = {
+        nickname = trim(nickname),
+        card = trim(card),
+    }
+end
+
+local function get_group_member_map(group_id)
+    local gid = tonumber(group_id) or 0
+    if gid <= 0 then return nil end
+    local gid_key = norm_uid(gid)
+    local now = os.time()
+    local cached = member_cache[gid_key]
+    if type(cached) == "table" and type(cached.members) == "table" and (now - (cached.ts or 0)) < MEMBER_CACHE_TTL then
+        return cached.members
+    end
+    local list, err = jn.onebot11.get_group_member_list(gid)
+    if type(list) ~= "table" or #list == 0 then
+        if err then
+            jn.log.warn("签到插件：获取群成员列表失败，改用逐成员查询/历史昵称兜底: " .. tostring(err))
+        end
+        return nil
+    end
+    local map = {}
+    for _, m in ipairs(list) do
+        if type(m) == "table" then
+            local k = norm_uid(m.user_id)
+            if k ~= "" then
+                map[k] = {
+                    nickname = trim(m.nickname),
+                    card = trim(m.card),
+                }
+            end
         end
     end
-    return tostring(event.user_id)
+    member_cache[gid_key] = { ts = now, members = map }
+    return map
+end
+
+-- --------------------------------------------------------------------
+-- 辅助函数：获取用户显示名称（签到入库优先保留原昵称，实时刷新成员缓存）
+-- --------------------------------------------------------------------
+local function get_user_name(event)
+    local sender = type(event.sender) == "table" and event.sender or nil
+    if event.message_type == "group" then
+        local info = jn.onebot11.get_group_member_info(event.group_id, event.user_id)
+        if type(info) == "table" then
+            upsert_member_cache(event.group_id, event.user_id, info.nickname, info.card)
+            local name = pick_display_name("nickname", info.card, info.nickname, "")
+            if name ~= "" then return name end
+        end
+        if sender then
+            local name = pick_display_name("nickname", sender.card, sender.nickname, "")
+            if name ~= "" then return name end
+        end
+        return norm_uid(event.user_id)
+    end
+    if sender and trim(sender.nickname) ~= "" then
+        return trim(sender.nickname)
+    end
+    local sinfo = jn.onebot11.get_stranger_info(event.user_id)
+    if type(sinfo) == "table" and trim(sinfo.nickname) ~= "" then
+        return trim(sinfo.nickname)
+    end
+    return norm_uid(event.user_id)
+end
+
+-- --------------------------------------------------------------------
+-- 辅助函数：按配置模式解析榜单用户展示名（原昵称 vs 群名片）
+-- --------------------------------------------------------------------
+local function resolve_rank_name(group_id, mode, row, member_map, rpc_state)
+    local uid_raw = row["user_id"]
+    local uid_num = tonumber(uid_raw)
+    local uid_key = norm_uid(uid_raw)
+    local db_name = trim(row["user_name"])
+    local fallback = db_name ~= "" and db_name or uid_key
+
+    if group_id > 0 and uid_num and uid_key ~= "" then
+        local cached = member_map and member_map[uid_key]
+        if type(cached) == "table" then
+            local picked = pick_display_name(mode, cached.card, cached.nickname, "")
+            if picked ~= "" then return picked end
+        elseif rpc_state.member_failures < 2 then
+            local info = jn.onebot11.get_group_member_info(group_id, uid_num)
+            if type(info) == "table" and (trim(info.nickname) ~= "" or trim(info.card) ~= "") then
+                upsert_member_cache(group_id, uid_num, info.nickname, info.card)
+                local picked = pick_display_name(mode, info.card, info.nickname, "")
+                if picked ~= "" then return picked end
+            else
+                rpc_state.member_failures = rpc_state.member_failures + 1
+            end
+        end
+    end
+
+    if (mode == "nickname" or db_name == "") and uid_num and rpc_state.stranger_failures < 2 then
+        local sinfo = jn.onebot11.get_stranger_info(uid_num)
+        if type(sinfo) == "table" and trim(sinfo.nickname) ~= "" then
+            return trim(sinfo.nickname)
+        else
+            rpc_state.stranger_failures = rpc_state.stranger_failures + 1
+        end
+    end
+
+    return fallback
 end
 
 -- --------------------------------------------------------------------
@@ -282,11 +422,15 @@ jn.command.register("rank", function(args, event)
         return true
     end
 
+    local name_mode = (group_id > 0) and parse_rank_name_mode(jn.config.get("rank_name_mode")) or "nickname"
+    local member_map = get_group_member_map(group_id)
+    local rpc_state = { member_failures = 0, stranger_failures = 0 }
+
     local lines = {string.format("签到排行榜 (Top %d):", rank_limit)}
     local medals = { "🥇", "🥈", "🥉" }
     for i, row in ipairs(rows) do
         local medal = medals[i] or string.format("%d.", i)
-        local name = row["user_name"] and row["user_name"] ~= "" and row["user_name"] or tostring(row["user_id"])
+        local name = resolve_rank_name(group_id, name_mode, row, member_map, rpc_state)
         local total = tonumber(row["total"]) or 0
         local days = tonumber(row["check_days"]) or 0
         lines[#lines + 1] = string.format("%s %s — %d 分 (%d 天)", medal, name, total, days)
