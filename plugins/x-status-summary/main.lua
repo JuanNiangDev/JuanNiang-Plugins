@@ -669,6 +669,13 @@ local function send_segments_sync(batch, segments)
     return jn.onebot11.send_private_msg_sync(t.target_id, segments)
 end
 
+-- 宿主 WS callAPI 在 10s 超时返回 timeout，但协议端仍在继续下载外链媒体并通常会在几秒后送达；
+-- 对 timeout 必须跳过纯文本/链接降级，仅在协议端明确返回失败时兜底，避免先文本后图文双发。
+local function is_send_timeout_err(err)
+    local s = tostring(err or ""):lower()
+    return s:find("timeout", 1, true) ~= nil or s:find("deadline exceeded", 1, true) ~= nil
+end
+
 local function media_segments(e, max_images)
     local segs = {}
     if not cfg_bool("send_media", true) then return segs end
@@ -855,23 +862,33 @@ local function finish(batch)
             jn.log.info(string.format("[x-status] 发送 id=%s：图文 %d 张 + 视频 %d 条",
                 tostring(e.id), img_n, #videos))
 
-            -- 先发「正文 + 图片」：失败就降级纯文本，保证总结一定送达
+            -- 先发「正文 + 图片」：明确失败时降级纯文本，等待超时则不再盲目重发（协议端仍在上传）
             local ok, err = send_segments_sync(batch, segs)
             if not ok then
-                jn.log.warn(string.format("[x-status] 图文发送失败，降级纯文本 id=%s err=%s",
-                    tostring(e.id), tostring(err)))
-                send_segments(batch, { { type = "text", data = { text = text } } })
+                if is_send_timeout_err(err) then
+                    jn.log.warn(string.format("[x-status] 图文发送响应超时（协议端可能仍在拉图送达），跳过纯文本降级防双发 id=%s err=%s",
+                        tostring(e.id), tostring(err)))
+                else
+                    jn.log.warn(string.format("[x-status] 图文发送失败，降级纯文本 id=%s err=%s",
+                        tostring(e.id), tostring(err)))
+                    send_segments(batch, { { type = "text", data = { text = text } } })
+                end
             end
 
-            -- 再发视频：失败降级成原推链接，避免「总结到了视频没了」还查不到原因
+            -- 再发视频：明确失败时降级成原推链接，等待超时不重复发链接
             for _, v in ipairs(videos) do
                 local vok, verr = send_segments_sync(batch, { v })
                 if not vok then
-                    jn.log.warn(string.format("[x-status] 视频发送失败，降级为链接 id=%s err=%s",
-                        tostring(e.id), tostring(verr)))
-                    local line = "🎬 视频发送失败，原推："
-                        .. ((e.url and e.url ~= "") and e.url or (v.data and v.data.file) or "")
-                    send_segments(batch, { { type = "text", data = { text = line } } })
+                    if is_send_timeout_err(verr) then
+                        jn.log.warn(string.format("[x-status] 视频发送响应超时（协议端可能仍在上传送达），跳过链接降级防双发 id=%s err=%s",
+                            tostring(e.id), tostring(verr)))
+                    else
+                        jn.log.warn(string.format("[x-status] 视频发送失败，降级为链接 id=%s err=%s",
+                            tostring(e.id), tostring(verr)))
+                        local line = "🎬 视频发送失败，原推："
+                            .. ((e.url and e.url ~= "") and e.url or (v.data and v.data.file) or "")
+                        send_segments(batch, { { type = "text", data = { text = line } } })
+                    end
                 end
             end
         end
