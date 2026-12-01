@@ -277,13 +277,135 @@ local function strip_images_from_nodes(nodes)
     return out, removed
 end
 
+-- --------------------------------------------------------------------
+-- 撤回追踪（bot_msg_id + trigger_msg_id 双 ID 锚定）
+-- --------------------------------------------------------------------
+local RECALLED_IDS = {}
+
+local function norm_msg_id(v)
+    if v == nil then return "" end
+    local s
+    if type(v) == "number" then
+        if v == 0 then return "" end
+        s = string.format("%.0f", v)
+    else
+        s = trim(v)
+    end
+    if s == "" or s == "0" then return "" end
+    return s
+end
+
+local function prune_recalled_ids(now)
+    local ttl = math.max(3600, cfg_num("hold_window", 1800) + cfg_num("relay_window", 60) + 600)
+    for k, ts in pairs(RECALLED_IDS) do
+        if (now - ts) > ttl then
+            RECALLED_IDS[k] = nil
+        end
+    end
+end
+
+local function mark_recalled(mid)
+    local id = norm_msg_id(mid)
+    if id == "" then return end
+    local now = os.time()
+    RECALLED_IDS[id] = now
+    prune_recalled_ids(now)
+    if jn.cache and jn.cache.set then
+        local ttl = math.max(3600, cfg_num("hold_window", 1800) + 600)
+        jn.cache.set("relay_recall:" .. id, "1", ttl)
+    end
+end
+
+local function is_recalled_id(mid)
+    local id = norm_msg_id(mid)
+    if id == "" then return false end
+    if RECALLED_IDS[id] ~= nil then return true end
+    if jn.cache and jn.cache.get and jn.cache.get("relay_recall:" .. id) then
+        RECALLED_IDS[id] = os.time()
+        return true
+    end
+    return false
+end
+
+local function item_matches_msg_id(it, target_id)
+    if not it or target_id == "" then return false end
+    return (it.bot_msg_id == target_id) or (it.trigger_msg_id == target_id)
+end
+
 local function is_timeout_err(err)
     return tostring(err or ""):lower():find("timeout", 1, true) ~= nil
 end
 
+local function is_transient_rpc_err(err)
+    local low = tostring(err or ""):lower()
+    return low:find("timeout", 1, true) ~= nil
+        or low:find("eof", 1, true) ~= nil
+        or low:find("connection", 1, true) ~= nil
+        or low:find("broken pipe", 1, true) ~= nil
+        or low:find("refused", 1, true) ~= nil
+end
+
+local function release_dedup_key(dk)
+    if dk and dk ~= "" and jn.cache and jn.cache.del then
+        jn.cache.del(dk)
+    end
+end
+
+local function copy_item_with_ids(it, bot_msg_id, trigger_msg_id, dedup_key)
+    return {
+        user_id = it.user_id,
+        nickname = it.nickname,
+        segments = it.segments,
+        bot_msg_id = bot_msg_id,
+        trigger_msg_id = trigger_msg_id,
+        dedup_key = dedup_key,
+    }
+end
+
+local function filter_valid_items(items)
+    local block_recall = cfg_bool("block_recalled", true)
+    local verify_msg = cfg_bool("verify_before_send", true)
+        and jn.onebot11 ~= nil and jn.onebot11.get_msg ~= nil
+    if not block_recall and not verify_msg then
+        return items
+    end
+    local kept, checked = {}, {}
+    local function is_id_missing(id)
+        if id == "" then return false end
+        if block_recall and is_recalled_id(id) then return true end
+        if verify_msg then
+            if checked[id] ~= nil then return checked[id] end
+            local info, err = jn.onebot11.get_msg(id)
+            local missing = (info == nil) and (err ~= nil) and (not is_transient_rpc_err(err))
+            checked[id] = missing
+            if missing then
+                mark_recalled(id)
+                return true
+            end
+        end
+        return false
+    end
+
+    for _, it in ipairs(items or {}) do
+        if is_id_missing(norm_msg_id(it.bot_msg_id)) or is_id_missing(norm_msg_id(it.trigger_msg_id)) then
+            release_dedup_key(it.dedup_key)
+            jn.log.info(string.format("[%s] 拦截已撤回/失效消息，移出转发队列 (bot_msg=%s trigger_msg=%s)",
+                PLUGIN_NAME, tostring(it.bot_msg_id or ""), tostring(it.trigger_msg_id or "")))
+        else
+            kept[#kept + 1] = it
+        end
+    end
+    return kept
+end
+
+local LAST_SENT_AT = {}
+
 local function deliver_bucket(target_gid, bucket)
-    local items = bucket and bucket.items or {}
-    if #items == 0 then return end
+    local raw_items = bucket and bucket.items or {}
+    if #raw_items == 0 then return false end
+
+    local items = filter_valid_items(raw_items)
+    if #items == 0 then return false end
 
     local fmin = math.max(1, cfg_num("forward_min_count", 1))
     local want_forward = cfg_bool("merge_forward", true)
@@ -305,23 +427,23 @@ local function deliver_bucket(target_gid, bucket)
         local _, ferr = jn.onebot11.send_group_forward_msg_sync(target_gid, nodes)
         if ferr == nil then
             jn.log.info(string.format("[%s] 已向群 %s 合并转发 %d 条节点", PLUGIN_NAME, tostring(target_gid), #nodes))
-            return
+            return true
         end
         local text_nodes, removed = strip_images_from_nodes(nodes)
         if removed and #text_nodes > 0 then
             local _, ferr2 = jn.onebot11.send_group_forward_msg_sync(target_gid, text_nodes)
             if ferr2 == nil then
                 jn.log.warn(string.format("[%s] 群 %s 带图转发失败(%s)，已降级纯文本合并转发", PLUGIN_NAME, tostring(target_gid), tostring(ferr)))
-                return
+                return true
             end
             if is_timeout_err(ferr2) then
                 jn.log.warn(string.format("[%s] 群 %s 纯文本合并转发回包超时，按已投递处理以防重复", PLUGIN_NAME, tostring(target_gid)))
-                return
+                return true
             end
             ferr = ferr2
         elseif is_timeout_err(ferr) then
             jn.log.warn(string.format("[%s] 群 %s 合并转发回包超时，按已投递处理以防重复", PLUGIN_NAME, tostring(target_gid)))
-            return
+            return true
         end
         jn.log.warn(string.format("[%s] 群 %s 合并转发失败，退回普通逐条发送: %s", PLUGIN_NAME, tostring(target_gid), tostring(ferr)))
     end
@@ -329,11 +451,16 @@ local function deliver_bucket(target_gid, bucket)
     for _, it in ipairs(items) do
         jn.onebot11.send_group_msg(target_gid, it.segments)
     end
+    return true
 end
 
 -- --------------------------------------------------------------------
--- 按目标群攒批缓冲：支持 sliding（叠加防抖，默认）与 fixed（同时固定延时）
+-- 两级调度队列：
+--   Stage 1 (HOLD): 全局 hold_window（默认 1800s = 30min；0 = 跳过观察期）
+--   Stage 2 (BUF):  目标群 relay_window（默认 60s），兼顾多条合并与两轮转发间隔
 -- --------------------------------------------------------------------
+local HOLD = {}
+local hold_seq = 0
 local BUF = {}
 local buf_seq = 0
 
@@ -341,18 +468,25 @@ local function flush_bucket(gid_key)
     local b = BUF[gid_key]
     if not b then return end
     BUF[gid_key] = nil
-    deliver_bucket(b.target_gid, b)
-end
-
-function on_timer_response(req_id, ctx, result, err)
-    if type(ctx) ~= "table" or ctx.action ~= "relay_flush" then return end
-    local b = BUF[ctx.key]
-    if b and b.seq == ctx.seq then
-        flush_bucket(ctx.key)
+    if deliver_bucket(b.target_gid, b) then
+        LAST_SENT_AT[gid_key] = os.time()
     end
 end
 
-local function enqueue_for_target(target_gid, items)
+local function schedule_bucket_timer(key, b, wait_sec, force_reset)
+    if not (jn.timer and jn.timer.after) then
+        flush_bucket(key)
+        return
+    end
+    if force_reset or not b.has_timer then
+        buf_seq = buf_seq + 1
+        b.seq = buf_seq
+        b.has_timer = true
+        jn.timer.after(wait_sec, { action = "relay_flush", key = key, seq = b.seq })
+    end
+end
+
+local function enqueue_send_bucket(target_gid, items)
     if #items == 0 then return end
     local key = tostring(target_gid)
     local b = BUF[key]
@@ -364,37 +498,149 @@ local function enqueue_for_target(target_gid, items)
         b.items[#b.items + 1] = it
     end
 
-    local window = cfg_num("relay_window", 60)
+    local window = math.max(0, cfg_num("relay_window", 60))
     local batch_max = math.max(0, cfg_num("batch_max_count", 20))
     if window <= 0 then
         flush_bucket(key)
         return
     end
+
+    local elapsed = os.time() - (LAST_SENT_AT[key] or 0)
+    local cooldown_left = math.max(0, window - elapsed)
+
     if batch_max > 0 and #b.items >= batch_max then
-        flush_bucket(key)
+        if cooldown_left <= 0 then
+            flush_bucket(key)
+        else
+            schedule_bucket_timer(key, b, cooldown_left, true)
+        end
         return
     end
 
     local delay_mode = trim(cfg_string("delay_mode", "sliding")):lower()
-    if jn.timer and jn.timer.after then
-        if delay_mode == "fixed" then
-            -- 固定窗口：仅首条设一次定时器，后续并入同批不再延后
-            if not b.has_timer then
-                buf_seq = buf_seq + 1
-                b.seq = buf_seq
-                b.has_timer = true
-                jn.timer.after(window, { action = "relay_flush", key = key, seq = b.seq })
-            end
-        else
-            -- 叠加防抖（默认）：每次有新内容都重置 60s 倒计时
-            buf_seq = buf_seq + 1
-            b.seq = buf_seq
-            b.has_timer = true
-            jn.timer.after(window, { action = "relay_flush", key = key, seq = b.seq })
-        end
+    if delay_mode == "fixed" then
+        schedule_bucket_timer(key, b, math.max(window, cooldown_left), false)
     else
-        flush_bucket(key)
+        schedule_bucket_timer(key, b, math.max(window, cooldown_left), true)
     end
+end
+
+local function remove_recalled_from_queues(mid)
+    local id = norm_msg_id(mid)
+    if id == "" then return 0 end
+    local removed_cnt = 0
+
+    for hid, hentry in pairs(HOLD) do
+        local kept = {}
+        for _, it in ipairs(hentry.items or {}) do
+            if item_matches_msg_id(it, id) then
+                release_dedup_key(it.dedup_key)
+                removed_cnt = removed_cnt + 1
+            else
+                kept[#kept + 1] = it
+            end
+        end
+        if #kept == 0 then
+            HOLD[hid] = nil
+        else
+            hentry.items = kept
+        end
+    end
+
+    for k, b in pairs(BUF) do
+        local kept = {}
+        for _, it in ipairs(b.items or {}) do
+            if item_matches_msg_id(it, id) then
+                release_dedup_key(it.dedup_key)
+                removed_cnt = removed_cnt + 1
+            else
+                kept[#kept + 1] = it
+            end
+        end
+        if #kept == 0 then
+            BUF[k] = nil
+        else
+            b.items = kept
+        end
+    end
+
+    if removed_cnt > 0 then
+        jn.log.info(string.format("[%s] 检测到撤回消息 msg_id=%s，已从转发队列移除 %d 条记录",
+            PLUGIN_NAME, id, removed_cnt))
+    end
+    return removed_cnt
+end
+
+function on_timer_response(req_id, ctx, result, err)
+    if type(ctx) ~= "table" then return end
+    if ctx.action == "relay_hold_release" then
+        local hentry = HOLD[ctx.hold_id]
+        if not hentry then return end
+        HOLD[ctx.hold_id] = nil
+        local valid = {}
+        for _, it in ipairs(hentry.items or {}) do
+            if is_recalled_id(it.bot_msg_id) or is_recalled_id(it.trigger_msg_id) then
+                release_dedup_key(it.dedup_key)
+            else
+                valid[#valid + 1] = it
+            end
+        end
+        if #valid > 0 then
+            enqueue_send_bucket(hentry.target_gid, valid)
+        end
+        return
+    end
+    if ctx.action == "relay_flush" then
+        local b = BUF[ctx.key]
+        if b and b.seq == ctx.seq then
+            flush_bucket(ctx.key)
+        end
+    end
+end
+
+local function enqueue_for_target(target_gid, items, bot_msg_id, trigger_msg_id, dedup_key)
+    if #items == 0 then return end
+    if cfg_bool("block_recalled", true) and (is_recalled_id(bot_msg_id) or is_recalled_id(trigger_msg_id)) then
+        release_dedup_key(dedup_key)
+        return
+    end
+    local stamped = {}
+    for _, it in ipairs(items) do
+        stamped[#stamped + 1] = copy_item_with_ids(it, bot_msg_id, trigger_msg_id, dedup_key)
+    end
+
+    local hold_sec = math.max(0, cfg_num("hold_window", 1800))
+    if hold_sec > 0 and jn.timer and jn.timer.after then
+        hold_seq = hold_seq + 1
+        local hid = "h" .. tostring(hold_seq)
+        HOLD[hid] = {
+            target_gid = target_gid,
+            items = stamped,
+            release_at = os.time() + hold_sec,
+        }
+        jn.timer.after(hold_sec, { action = "relay_hold_release", hold_id = hid })
+        return
+    end
+
+    enqueue_send_bucket(target_gid, stamped)
+end
+
+-- --------------------------------------------------------------------
+-- 撤回监听：收到 group_recall 立即清理观察/待发队列，不消费事件
+-- --------------------------------------------------------------------
+function on_notice(event)
+    if type(event) ~= "table" or event.notice_type ~= "group_recall" then
+        return false
+    end
+    if not cfg_bool("block_recalled", true) then
+        return false
+    end
+    local mid = norm_msg_id(event.message_id)
+    if mid ~= "" then
+        mark_recalled(mid)
+        remove_recalled_from_queues(mid)
+    end
+    return false
 end
 
 -- --------------------------------------------------------------------
@@ -423,6 +669,12 @@ function on_outbound_message(ev)
         if not any_explicit_reply then return end
     end
 
+    local bot_msg_id = norm_msg_id(ev.message_id)
+    local trigger_msg_id = norm_msg_id(ev.reply_to)
+    if cfg_bool("block_recalled", true) and (is_recalled_id(bot_msg_id) or is_recalled_id(trigger_msg_id)) then
+        return
+    end
+
     local rules = parse_rules()
     if #rules == 0 then return end
 
@@ -448,8 +700,9 @@ function on_outbound_message(ev)
 
     for _, dst in ipairs(targets) do
         local dup = false
+        local dk = nil
         if dedup_ttl > 0 and sig ~= "" and jn.cache and jn.cache.get then
-            local dk = "relay_dup:" .. tostring(dst) .. ":" .. sig
+            dk = "relay_dup:" .. tostring(dst) .. ":" .. sig
             if jn.cache.get(dk) then
                 dup = true
             else
@@ -457,7 +710,7 @@ function on_outbound_message(ev)
             end
         end
         if not dup then
-            enqueue_for_target(dst, items)
+            enqueue_for_target(dst, items, bot_msg_id, trigger_msg_id, dk)
         end
     end
 end
@@ -476,18 +729,37 @@ end
 jn.command.register("relay status", function(args, event)
     if not is_admin(event) then return true, "仅管理员可查看转发队列状态" end
     local rules = parse_rules()
+    local hold_cnt = 0
+    for _, h in pairs(HOLD) do hold_cnt = hold_cnt + #(h.items or {}) end
     local queued_lines = {}
     for k, b in pairs(BUF) do
         queued_lines[#queued_lines + 1] = string.format("群 %s: %d 条待发", k, #b.items)
     end
     table.sort(queued_lines)
     local qtext = (#queued_lines > 0) and table.concat(queued_lines, "；") or "暂无堆积"
-    return true, string.format("group-relay 已加载 %d 条路由规则 | 窗口=%ss 模式=%s | 队列：%s",
-        #rules, cfg_string("relay_window", "60"), cfg_string("delay_mode", "sliding"), qtext)
+    return true, string.format("group-relay 已加载 %d 条路由规则 | 观察=%ss 转发窗口=%ss(%s) | 观察队列=%d 条 | 发送队列：%s",
+        #rules, cfg_string("hold_window", "1800"), cfg_string("relay_window", "60"), cfg_string("delay_mode", "sliding"), hold_cnt, qtext)
 end, { description = "查看跨群转发状态", usage = "/relay status" })
 
 jn.command.register("relay flush", function(args, event)
     if not is_admin(event) then return true, "仅管理员可手动刷出队列" end
+    local hkeys = {}
+    for hid in pairs(HOLD) do hkeys[#hkeys + 1] = hid end
+    for _, hid in ipairs(hkeys) do
+        local hentry = HOLD[hid]
+        HOLD[hid] = nil
+        if hentry and #(hentry.items or {}) > 0 then
+            local bkey = tostring(hentry.target_gid)
+            local b = BUF[bkey]
+            if not b then
+                b = { target_gid = hentry.target_gid, items = {}, seq = 0, has_timer = false }
+                BUF[bkey] = b
+            end
+            for _, it in ipairs(hentry.items) do
+                b.items[#b.items + 1] = it
+            end
+        end
+    end
     local keys = {}
     for k in pairs(BUF) do keys[#keys + 1] = k end
     for _, k in ipairs(keys) do flush_bucket(k) end

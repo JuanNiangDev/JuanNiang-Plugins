@@ -1,7 +1,7 @@
 name: "group-relay"
-version: "1.0.0"
+version: "1.1.0"
 author: "excniesNIED"
-description: "跨群插件出站消息合并转发：支持按源群、多插件类型/回复形态到多目标群的复杂路由规则，内置 60s 叠加防抖或固定延时聚合及防重防环"
+description: "跨群插件出站消息合并转发：支持按源群、多插件类型/回复形态到多目标群的复杂路由规则，内置撤回消息自动移出、30 分钟观察合并窗口及 60s 转发间隔窗口"
 entry: "main.lua"
 permissions:
   - onebot11

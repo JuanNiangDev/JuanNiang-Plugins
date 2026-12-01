@@ -9,11 +9,29 @@ configs:
     description: 仅拦截并转发由插件发出的群消息（不转发大模型普通聊天与人工消息）
     default: true
 
+  - key: hold_window
+    type: string
+    label: 消息撤回观察延迟窗口（秒）
+    description: 全量受路由插件消息先进入观察队列等待的秒数（默认 1800 = 30 分钟；设为 0 则不延迟、立刻进入转发窗口）；期间若原消息或机器人回复被撤回则移出队列不转发
+    default: "1800"
+
   - key: relay_window
     type: string
-    label: 合并转发窗口（秒）
-    description: 汇总同一目标群内多条待转发消息的等待秒数，默认 60；设为 0 则不攒批立即转发
+    label: 合并转发聚合间隔窗口（秒）
+    description: 汇总同一目标群内待转发消息及连续两轮转发之间的间隔秒数（默认 60；设为 0 则无聚合冷却直接转发）
     default: "60"
+
+  - key: block_recalled
+    type: bool
+    label: 撤回消息移出队列不转发
+    description: 监听源群 group_recall 撤回通知，若原触发消息或机器人总结消息被撤回则立刻移出队列
+    default: true
+
+  - key: verify_before_send
+    type: bool
+    label: 发送前二次核验未撤回
+    description: 正式投递到目标群前调用 get_msg 再次校验消息仍存在，防止断线/重启漏收撤回事件
+    default: true
 
   - key: delay_mode
     type: string
