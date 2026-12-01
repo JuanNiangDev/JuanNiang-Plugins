@@ -470,12 +470,17 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                     items[#items + 1] = "🎯 终极表现总评:\n" .. crit.overall_summary
                 end
             elseif s.key == "projects" then
+                local proj_imgs_on = common.da_bool("send_project_images", false)
+                local seen_proj = {}
                 for _, p in ipairs(projects) do
-                    if not p.invalid then
+                    local pkey = common.strip_wm(tostring(p.key or p.name or "")):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+                    if not p.invalid and (pkey == "" or not seen_proj[pkey]) then
+                        if pkey ~= "" then seen_proj[pkey] = true end
+                        local pimgs = (proj_imgs_on and type(p.images) == "table" and #p.images > 0) and p.images or nil
                         if p.text and p.text ~= "" then
-                            items[#items + 1] = { text = p.text, images = p.images }
+                            items[#items + 1] = { text = common.strip_wm(p.text), images = pimgs }
                         else
-                            local lines = { "📦 " .. p.name }
+                            local lines = { "📦 " .. common.strip_wm(p.name) }
                             if p.ri then
                                 local tline = (p.ri.title and p.ri.title ~= "" and p.ri.title)
                                     or (p.ri.desc_cn and p.ri.desc_cn ~= "" and p.ri.desc_cn) or ""
@@ -491,7 +496,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                                 lines[#lines + 1] = p.summary
                             end
                             lines[#lines + 1] = p.url
-                            items[#items + 1] = { text = table.concat(lines, "\n"), images = p.images }
+                            items[#items + 1] = { text = table.concat(lines, "\n"), images = pimgs }
                         end
                     end
                 end
@@ -762,23 +767,12 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             if ferr == nil then return 1, #nodes end
 
             local text_nodes = nodes_text_only(nodes, uin, name)
-            local _, ferr2 = send_onebot_forward_sync(target_type, target_id, text_nodes)
-            if ferr2 == nil then
-                jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发带图失败，已改纯文本转发并单独补图: " .. tostring(ferr))
-                local imgs = {}
-                for _, s in ipairs(sections) do
-                    for _, item in ipairs(s.items) do
-                        for _, u in ipairs(item_images(item) or {}) do imgs[#imgs + 1] = u end
-                    end
+            if #text_nodes > 0 then
+                local _, ferr2 = send_onebot_forward_sync(target_type, target_id, text_nodes)
+                if ferr2 == nil then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发带图失败，已降级为纯文本合并转发（不外层补图）: " .. tostring(ferr))
+                    return 1, #text_nodes
                 end
-                for i = 1, #imgs, 4 do
-                    local segs = {}
-                    for k = i, math.min(i + 3, #imgs) do
-                        segs[#segs + 1] = { type = "image", data = { file = imgs[k] } }
-                    end
-                    send_onebot_msg(target_type, target_id, segs)
-                end
-                return 1, #text_nodes
             end
             jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发失败，改用合并文本: " .. tostring(ferr))
             return send_nodes_as_text(target_type, target_id, nodes), #nodes

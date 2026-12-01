@@ -567,6 +567,7 @@ return function(jn, common)
                         images = images,
                     }
                 elseif rkind and rname and rurl then
+                    rname = strip_wm(rname):gsub("^%s+", ""):gsub("%s+$", "")
                     local title_guess = ""
                     if clean[2] and not clean[2]:find("^https?://") then
                         title_guess = strip_leading_decor(clean[2])
@@ -604,19 +605,25 @@ return function(jn, common)
     function M.collect_sources(messages)
         local projects, pindex = {}, {}
         local projects_on = da_bool("enable_projects", true)
+        local project_imgs_on = da_bool("send_project_images", false)
         local bot_article, bot_raw, card_articles = {}, {}, {}
         local img_total = 0
 
         local function register_bot_blocks(src_text)
             for _, b in ipairs(M.parse_bot_blocks(src_text)) do
                 if projects_on and b.kind == "repo" and b.name ~= "" then
-                    local key = b.name:lower()
+                    local clean_name = strip_wm(b.name):gsub("^%s+", ""):gsub("%s+$", "")
+                    b.name = clean_name
+                    local key = clean_name:lower()
                     b.key = key
                     b.kind = b.repo_kind or infer_repo_kind(b.url)
+                    if not project_imgs_on then
+                        b.images = {}
+                    end
                     local prev_idx = pindex[key]
                     if prev_idx then
                         local prev = projects[prev_idx]
-                        if (not prev.text or #b.text > #prev.text) or (#b.images > #prev.images) then
+                        if (not prev.text or #b.text > #prev.text) or (project_imgs_on and #b.images > #prev.images) then
                             img_total = img_total + #b.images
                             projects[prev_idx] = b
                         end

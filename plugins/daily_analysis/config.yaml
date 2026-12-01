@@ -121,6 +121,12 @@ configs:
     description: "开启后收集仓库链接与 repo-intro 卡片并生成开源项目板块；关闭后不收集、不补全简介、不发送该板块"
     default: true
 
+  - key: send_project_images
+    type: bool
+    label: "开源项目附带卡片图"
+    description: "是否在日报开源项目板块附带 repo-intro 卡片图；默认关闭（仅保留文字与链接，避免 QQ CDN 临时图片过期报错或外层刷屏）"
+    default: false
+
   - key: filter_keywords
     type: list
     label: "排除关键词"

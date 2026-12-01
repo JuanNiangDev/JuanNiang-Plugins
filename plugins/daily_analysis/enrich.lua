@@ -124,12 +124,13 @@ return function(jn, common, sources)
         ]], { rkey, gid })
         if ok_hist and type(hrows) == "table" and type(hrows[1]) == "table" then
             local h = hrows[1]
-            local card_text = tostring(h.card_text or "")
-            local summary = tostring(h.summary or h.desc_cn or "")
-            local title = tostring(h.title or "")
+            local card_text = common.strip_wm(tostring(h.card_text or ""))
+            local summary = common.strip_wm(tostring(h.summary or h.desc_cn or ""))
+            local title = common.strip_wm(tostring(h.title or ""))
             if card_text ~= "" or summary ~= "" then
                 local imgs = {}
-                if type(h.images_json) == "string" and h.images_json ~= "" and jn.json and jn.json.decode then
+                if common.da_bool("send_project_images", false)
+                    and type(h.images_json) == "string" and h.images_json ~= "" and jn.json and jn.json.decode then
                     local okd, decoded = pcall(jn.json.decode, h.images_json)
                     if okd and type(decoded) == "table" then imgs = decoded end
                 end
@@ -139,7 +140,7 @@ return function(jn, common, sources)
                     text = card_text ~= "" and card_text or nil,
                     images = imgs,
                     title = title,
-                    desc_cn = tostring(h.desc_cn or ""),
+                    desc_cn = common.strip_wm(tostring(h.desc_cn or "")),
                     summary = summary,
                 }
             end
