@@ -1,7 +1,7 @@
 name: "repo-intro"
-version: "1.0.1"
+version: "2.0.0"
 author: "Redrock"
-description: "发送 GitHub / Hugging Face / ModelScope 仓库链接时，自动引用原消息并翻译描述、总结 README（复用主程序 LLM）"
+description: "多平台代码仓库/Issue/PR/目录/代码自动总结插件（支持 GitHub / Gitee / GitLab / GitCode / AtomGit / Gitea 含 Codeberg，及自建实例）"
 entry: "main.lua"
 permissions:
   - onebot11

@@ -1,0 +1,114 @@
+# ====================================================================
+# model-summary AI 模型与数据集总结插件配置（由 repo-intro 拆分独立）
+# ====================================================================
+
+configs:
+  - key: enable_huggingface
+    type: bool
+    label: 启用 Hugging Face
+    description: 识别 huggingface.co 与 hf-mirror.com 的模型、数据集、Space 链接
+    default: true
+
+  - key: enable_modelscope
+    type: bool
+    label: 启用 ModelScope（魔搭）
+    description: 识别 modelscope.cn 的模型、数据集、创空间链接
+    default: true
+
+  - key: hf_mirror
+    type: bool
+    label: Hugging Face 使用镜像
+    description: 开启后访问 hf-mirror.com 抓取 API、README 与组织/个人头像
+    default: true
+
+  - key: proxy
+    type: string
+    label: HTTP 代理地址
+    description: 未启用 hf_mirror 时可填写访问 huggingface.co 的 HTTP 代理；留空直连
+    default: ""
+
+  - key: enable_summary
+    type: bool
+    label: 启用 LLM 总结
+    default: true
+
+  - key: use_context_text
+    type: bool
+    label: 结合附带上下文
+    default: true
+
+  - key: reply_quote
+    type: bool
+    label: 引用原消息
+    default: true
+
+  - key: group_only
+    type: bool
+    label: 仅群聊生效
+    default: false
+
+  - key: cache_ttl
+    type: string
+    label: 结果缓存时长（秒）
+    default: "604800"
+
+  - key: model_readme_max_chars
+    type: string
+    label: 模型卡片 README 最大字符数
+    default: "30000"
+
+  - key: llm_timeout
+    type: string
+    label: LLM 超时（秒）
+    default: "60"
+
+  - key: llm_min_interval
+    type: string
+    label: LLM 请求最小间隔（秒）
+    default: "3"
+
+  - key: llm_max_retries
+    type: string
+    label: LLM 限流重试次数
+    default: "3"
+
+  - key: max_models
+    type: string
+    label: 单条消息最多处理链接数
+    default: "5"
+
+  - key: summary_min_chars
+    type: string
+    label: 总结最小字数
+    default: "50"
+
+  - key: summary_max_chars
+    type: string
+    label: 总结最大字数
+    default: "400"
+
+  - key: card_enabled
+    type: bool
+    label: 生成 C-1 模型/数据集卡片
+    description: 使用浅色高对比动态高度卡片，自适应多档峰谷定价与数据集 Splits 展示
+    default: true
+
+  - key: card_width
+    type: string
+    label: 卡片宽度（px）
+    default: "900"
+
+  - key: card_height
+    type: string
+    label: 卡片最小基准高度（px）
+    default: "450"
+
+  - key: hf_token
+    type: string
+    label: Hugging Face Token（可选）
+    default: ""
+
+  - key: ms_token
+    type: string
+    label: ModelScope Token（可选）
+    default: ""
