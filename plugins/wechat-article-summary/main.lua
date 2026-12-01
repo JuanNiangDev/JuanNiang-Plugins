@@ -722,8 +722,8 @@ local function deliver(batch)
     pcall(persist_wx_history, batch.target, entries)
 
     local t = batch.target
-    local threshold = math.max(1, cfg_num("batch_threshold", 3))
-    local want_forward = cfg_bool("merge_forward", true) and #entries >= threshold
+    local fmin = math.max(1, cfg_num("forward_min_count", cfg_num("batch_threshold", 1)))
+    local want_forward = cfg_bool("merge_forward", true) and #entries >= fmin
     local can_forward = (t.message_type == "group" and jn.onebot11.send_group_forward_msg_sync ~= nil)
         or (t.message_type ~= "group" and jn.onebot11.send_private_forward_msg_sync ~= nil)
 
@@ -940,13 +940,8 @@ end
 
 -- 构建批次：过滤缓存/在途去重，返回 entries 与需抓取的 index 列表
 local function build_batch(all)
-    local max = cfg_num("max_articles", 5)
     local entries, uncached = {}, {}
     for _, e in ipairs(all) do
-        if #entries >= max then
-            jn.log.info("[wechat-article-summary] 单条链接数超过 " .. max .. "，忽略后续")
-            break
-        end
         local cached = article_cache_get(e)
         if cached then
             e.llm = cached
@@ -1000,11 +995,30 @@ local function start_pipeline(target, parsed)
 end
 
 -- --------------------------------------------------------------------
--- 跨消息攒批：同群同一人 batch_window 秒内的公众号链接合并投递
--- 收到最后一条起等 batch_window 秒（防抖滑动窗口），攒满 batch_threshold 条立即发送
+-- 跨消息攒批：群聊/私聊 batch_window 秒内的公众号链接合并投递
+-- 收到最后一条起等 batch_window 秒（防抖滑动窗口），攒满 batch_max_count 篇提前发一批
 -- --------------------------------------------------------------------
 local BUF = {}
 local buf_seq = 0
+
+local function ensure_buffer(key, event, target_id)
+    local b = BUF[key]
+    if not b then
+        b = {
+            entries = {},
+            seq = 0,
+            has_timer = false,
+            target = {
+                message_type = event.message_type,
+                target_id = target_id,
+                message_id = event.message_id,
+                reply_quote = cfg_bool("reply_quote", true),
+            },
+        }
+        BUF[key] = b
+    end
+    return b
+end
 
 local function flush_buffer(key)
     local b = BUF[key]
@@ -1016,7 +1030,7 @@ end
 function on_timer_response(req_id, ctx, result, err)
     if type(ctx) == "table" and ctx.action == "wx_batch_flush" then
         local b = BUF[ctx.key]
-        -- 代际号不匹配说明这批已因攒满提前发出，旧 timer 到点空转
+        -- 代际号不匹配说明期间收到新链接重设了窗口，或已攒满提前发出，旧 timer 空转
         if b and b.seq == ctx.seq then
             jn.log.info("[wechat-article-summary] 攒批窗口到点，发送 " .. #b.entries .. " 篇")
             flush_buffer(ctx.key)
@@ -1039,48 +1053,67 @@ function on_message(event)
     local parsed = parse_urls(raw)
     if #parsed == 0 then return false, false end -- 只处理公众号链接，其它（GitHub 等）不碰
 
-    local target_id = (event.group_id ~= 0 and event.group_id) or event.user_id
-    local key = tostring(target_id) .. ":" .. tostring(event.user_id)
-    local b = BUF[key]
-    if not b then
-        b = {
-            entries = {},
-            seq = 0,
-            target = {
-                message_type = event.message_type,
-                target_id = target_id,
-                message_id = event.message_id,
-                reply_quote = cfg_bool("reply_quote", true),
-            },
-        }
-        BUF[key] = b
+    -- 单条消息最多取 max_articles 篇
+    local msg_max = math.max(1, cfg_num("max_articles", 5))
+    if #parsed > msg_max then
+        jn.log.info("[wechat-article-summary] 单条链接数超过 " .. msg_max .. "，忽略后续")
+        local cut = {}
+        for i = 1, msg_max do cut[i] = parsed[i] end
+        parsed = cut
     end
 
-    -- 窗口内同链接只收一次
-    local seen = {}
-    for _, e in ipairs(b.entries) do seen[e.key] = true end
+    local target_id = (event.group_id ~= 0 and event.group_id) or event.user_id
+    local per_group = cfg_bool("batch_per_group", true)
+    local key
+    if event.message_type == "group" and per_group then
+        key = "group:" .. tostring(target_id)
+    else
+        key = tostring(event.message_type or "private") .. ":" .. tostring(target_id) .. ":" .. tostring(event.user_id)
+    end
+
+    local window = cfg_num("batch_window", 60)
+    local batch_max = math.max(0, cfg_num("batch_max_count", 10))
+    local added = 0
+
     for _, e in ipairs(parsed) do
-        if not seen[e.key] then
-            seen[e.key] = true
+        local b = ensure_buffer(key, event, target_id)
+        local dup = false
+        for _, prev in ipairs(b.entries) do
+            if prev.key == e.key then
+                dup = true
+                break
+            end
+        end
+        if not dup then
             b.entries[#b.entries + 1] = e
+            added = added + 1
+            if window <= 0 then
+                -- window <= 0 在循环外统一 flush，保留同条消息内多篇合并能力
+            elseif batch_max > 0 and #b.entries >= batch_max then
+                jn.log.info("[wechat-article-summary] 攒满 " .. #b.entries .. " 篇，立即发送")
+                flush_buffer(key)
+            end
         end
     end
 
-    local threshold = math.max(1, cfg_num("batch_threshold", 3))
-    local window = cfg_num("batch_window", 60)
-    if #b.entries >= threshold or window <= 0 then
-        jn.log.info("[wechat-article-summary] 攒满 " .. #b.entries .. " 篇，立即发送")
+    local b = BUF[key]
+    if not b or #b.entries == 0 then return true, false end
+
+    if window <= 0 then
         flush_buffer(key)
         return true, false
     end
 
-    -- 防抖滑动窗口：每收到新链接都重置为等待满 batch_window（默认 60s）
+    -- 防抖滑动窗口：每收到新链接都重置为等待满 batch_window 秒；无 timer 能力时立即发送
     if jn.timer and jn.timer.after then
-        buf_seq = buf_seq + 1
-        b.seq = buf_seq -- 旧 timer 因代际号失效
-        jn.timer.after(window, { action = "wx_batch_flush", key = key, seq = b.seq })
+        if added > 0 or not b.has_timer then
+            buf_seq = buf_seq + 1
+            b.seq = buf_seq -- 旧 timer 因代际号失效
+            b.has_timer = true
+            jn.timer.after(window, { action = "wx_batch_flush", key = key, seq = b.seq })
+        end
     else
-        flush_buffer(key) -- 无 timer 能力时立即发送
+        flush_buffer(key)
     end
     return true, false -- 消费：不进 Agent
 end
