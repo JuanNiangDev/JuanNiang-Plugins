@@ -128,14 +128,63 @@ local function url_encode_img(str)
     end))
 end
 
-local function is_badge_or_avatar(u)
-    local low = u:lower()
+local function is_badge_or_avatar(u, alt_text)
+    local low = tostring(u or ""):lower()
+    local path = low:gsub("%?.*$", "")
+    local fname = path:match("([^/]+)$") or path
     if low:find("shields%.io") or low:find("badgen%.net") or low:find("badge")
         or low:find("avatar") or low:find("favicon") or low:find("star%-history")
-        or low:find("trendshift") or low:find("%.svg") or low:find("%.ico") then
+        or low:find("trendshift") or low:find("contrib%.rocks") or low:find("opencollective%.com")
+        or low:find("%.svg") or low:find("%.ico") then
+        return true
+    end
+    if fname:match("^icon[%d_%-]*%.") or fname:match("^logo[%d_%-]*%.")
+        or fname:match("^banner[%d_%-]*%.")
+        or path:find("/icon/", 1, true) or path:find("/icons/", 1, true)
+        or path:find("/logo/", 1, true) or path:find("/logos/", 1, true)
+        or path:find("/avatars/", 1, true) then
+        return true
+    end
+    local alt = tostring(alt_text or ""):lower()
+    if alt ~= "" and (alt == "logo" or alt == "icon" or alt == "avatar" or alt == "badge"
+        or alt:find("图标", 1, true) or alt:find("头像", 1, true) or alt:find("徽章", 1, true)) then
         return true
     end
     return false
+end
+
+local function is_small_img_tag(tag)
+    local w = tag:match('[wW][iI][dD][tT][hH]%s*=%s*"?(%d+)"?')
+    local h = tag:match('[hH][eE][iI][gG][hH][tT]%s*=%s*"?(%d+)"?')
+    local wn, hn = tonumber(w), tonumber(h)
+    if (wn and wn > 0 and wn <= 200) or (hn and hn > 0 and hn <= 200) then
+        return true
+    end
+    return false
+end
+
+local function is_relevant_diagram_reply(desc)
+    local raw = trim(desc)
+    if raw == "" then return false end
+    local low = raw:lower()
+    -- 首句明确否定或说明“非架构图/结构图”时直接排除，防止复述提问词触发误匹配
+    if raw:match("^否") or raw:match("^不是") or raw:match("^并非")
+        or low:match("^no[%s,%.!:：]") or low:match("^not%s")
+        or raw:find("不是架构", 1, true) or raw:find("并非架构", 1, true)
+        or raw:find("不是结构", 1, true) or raw:find("并非结构", 1, true)
+        or raw:find("不是流程", 1, true) or raw:find("并非流程", 1, true)
+        or raw:find("不是图表", 1, true) or raw:find("并非图表", 1, true) then
+        return false
+    end
+    if low:find("logo", 1, true) or low:find("标志", 1, true) or low:find("商标", 1, true)
+        or low:find("图标", 1, true) or low:find("icon", 1, true)
+        or low:find("头像", 1, true) or low:find("avatar", 1, true) then
+        return false
+    end
+    return raw:find("架构", 1, true) ~= nil or raw:find("结构", 1, true) ~= nil
+        or raw:find("流程", 1, true) ~= nil or low:find("benchmark", 1, true) ~= nil
+        or raw:find("图表", 1, true) ~= nil or low:find("diagram", 1, true) ~= nil
+        or low:find("chart", 1, true) ~= nil
 end
 
 local function collect_readme_images(e)
@@ -144,19 +193,22 @@ local function collect_readme_images(e)
     if limit <= 0 or not e.readme or e.readme == "" then return {} end
 
     local candidates, seen = {}, {}
-    local function push_img(u)
+    local function push_img(u, alt_text)
         if not u or u == "" or not u:match("^https?://") then return end
-        if is_badge_or_avatar(u) then return end
+        if is_badge_or_avatar(u, alt_text) then return end
         if not seen[u] then
             seen[u] = true
             candidates[#candidates + 1] = u
         end
     end
 
-    for _, u in e.readme:gmatch("!%[([^%]]*)%]%(([^%s%)]+)") do push_img(u) end
+    for alt, u in e.readme:gmatch("!%[([^%]]*)%]%(([^%s%)]+)") do push_img(u, alt) end
     for tag in e.readme:gmatch("<[iI][mM][gG][^>]+>") do
-        local src = tag:match('[sS][rR][cC]%s*=%s*"([^"]+)"') or tag:match("[sS][rR][cC]%s*=%s*'([^']+)'")
-        if src then push_img(src) end
+        if not is_small_img_tag(tag) then
+            local src = tag:match('[sS][rR][cC]%s*=%s*"([^"]+)"') or tag:match("[sS][rR][cC]%s*=%s*'([^']+)'")
+            local alt = tag:match('[aA][lL][tT]%s*=%s*"([^"]*)"') or tag:match("[aA][lL][tT]%s*=%s*'([^']*)'")
+            if src then push_img(src, alt) end
+        end
     end
 
     local chosen = {}
@@ -166,16 +218,10 @@ local function collect_readme_images(e)
         if use_vision then
             local desc = ""
             local ok, v = pcall(function()
-                return jn.llm.vision_url("", u, "这张图是系统架构图、结构图、流程图或 benchmark 性能图表吗？只回答：是/否 + 一句话说明。")
+                return jn.llm.vision_url("", u, "这张图是系统架构图、结构图、流程图或 benchmark 性能图表吗？如果是项目 Logo、图标、头像或徽章请回答“否”。只回答：是/否 + 一句话说明。")
             end)
             if ok then desc = v end
-            local low = tostring(desc or ""):lower()
-            local relevant = low:find("架构", 1, true) or low:find("结构", 1, true)
-                or low:find("流程", 1, true) or low:find("benchmark", 1, true)
-                or low:find("图表", 1, true) or low:find("diagram", 1, true)
-                or low:find("chart", 1, true)
-            local is_logo = low:find("logo", 1, true) or low:find("标志", 1, true) or low:find("商标", 1, true)
-            if relevant and not is_logo then chosen[#chosen + 1] = u end
+            if is_relevant_diagram_reply(desc) then chosen[#chosen + 1] = u end
         else
             local low = u:lower()
             if low:find("bench", 1, true) or low:find("arch", 1, true)

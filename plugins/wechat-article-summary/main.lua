@@ -221,17 +221,65 @@ end
 -- --------------------------------------------------------------------
 -- HTML 解析（微信文章页）
 -- --------------------------------------------------------------------
--- 提取 meta 信息：og:title / og:description / 封面图 / 公众号名（var nickname，作者 js_author_name 不用）
+local function html_unescape(s)
+    if not s or s == "" then return "" end
+    -- &amp; 最后解码：避免 &amp;lt; 这类双重编码被提前解成 <
+    s = s:gsub("&nbsp;", " "):gsub("&lt;", "<"):gsub("&gt;", ">")
+    s = s:gsub("&#39;", "'"):gsub("&quot;", '"'):gsub("&amp;", "&")
+    return s
+end
+
+local function clean_meta_field(s)
+    if not s or s == "" then return "" end
+    s = s:gsub("<[^>]+>", " ")
+    s = html_unescape(s):gsub("%s+", " ")
+    return s:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function normalize_author(author, account)
+    local a = clean_meta_field(author)
+    local acc = clean_meta_field(account)
+    if a == "" or a == acc then return "" end
+    if a == "佚名" or a == "匿名" or a == "转载" or a == "原创" or a == "公众号" then
+        return ""
+    end
+    return a
+end
+
+local function pick_author(candidates, account)
+    for _, raw in ipairs(candidates) do
+        local norm = normalize_author(raw, account)
+        if norm ~= "" then return norm end
+    end
+    return ""
+end
+
+-- 提取 meta 信息：og:title / og:description / 封面图 / 公众号名 / 独立作者名
 local function extract_meta(html)
     local title = html:match('property="og:title" content="([^"]*)"') or ""
     local desc = html:match('property="og:description" content="([^"]*)"') or ""
     local cover = html:match('property="og:image" content="([^"]*)"') or ""
-    local account = html:match('var nickname = htmlDecode%("([^"]*)"%)')
-        or html:match('var nickname = "([^"]*)"')
-        or html:match("nick_name: '([^']*)'")
-        or ""
-    account = account:gsub("^%s+", ""):gsub("%s+$", "")
-    return title, desc, cover, account
+    local account = ""
+    for _, cand in ipairs({
+        html:match('var nickname = htmlDecode%("([^"]*)"%)'),
+        html:match('var nickname = "([^"]*)"'),
+        html:match("nick_name: '([^']*)'"),
+        html:match('<a[^>]*id="js_name"[^>]*>(.-)</a>'),
+    }) do
+        local cleaned = clean_meta_field(cand)
+        if cleaned ~= "" then
+            account = cleaned
+            break
+        end
+    end
+    local author = pick_author({
+        html:match('<span[^>]*id="js_author_name_text"[^>]*>(.-)</span>') or "",
+        html:match('<span[^>]*id="js_author_name"[^>]*>(.-)</span>') or "",
+        html:match("author:%s*'([^']*)'") or "",
+        html:match('<meta[^>]+name="author"[^>]+content="([^"]*)"') or "",
+        html:match('<meta[^>]+property="og:article:author"[^>]+content="([^"]*)"') or "",
+    }, account)
+    return title, desc, cover, account, author
 end
 
 -- 提取正文容器：id="js_content" 开标签之后到其配对 </div>（div 深度计数，
@@ -269,9 +317,7 @@ local function html_to_text(html)
     text = text:gsub("<script[^>]*>.-</script>", " ")
     text = text:gsub("<style[^>]*>.-</style>", " ")
     text = text:gsub("<[^>]+>", " ")
-    -- &amp; 最后解码：避免 &amp;lt; 这类双重编码被提前解成 <
-    text = text:gsub("&nbsp;", " "):gsub("&lt;", "<"):gsub("&gt;", ">")
-    text = text:gsub("&#39;", "'"):gsub("&quot;", '"'):gsub("&amp;", "&")
+    text = html_unescape(text)
     text = text:gsub("%s+", " ")
     return text:gsub("^%s+", ""):gsub("%s+$", "")
 end
@@ -428,7 +474,7 @@ end
 -- 解析文章页：成功返回 meta 表，失败返回 nil + 错误文案
 local function parse_article(body)
     if not body or body == "" then return nil, "抓取失败：空响应" end
-    local title, desc, cover, account = extract_meta(body)
+    local title, desc, cover, account, author = extract_meta(body)
     -- 经典格式：id="js_content" 容器 → 纯文本 + 有序图片（data-src）
     local body_html = extract_body(body)
     if body_html ~= "" then
@@ -441,6 +487,7 @@ local function parse_article(body)
             desc = desc,
             cover = cover,
             account = account,
+            author = author,
             content = truncate(content),
             images = extract_images(body_html),
             image_mode = "cover",
@@ -458,14 +505,17 @@ local function parse_article(body)
         if content == "" then content = cgi_text_to_text(cgi_string(cgi, "content")) end
         if content ~= "" then
             local cgi_title = cgi_string(cgi, "title")
-            local cgi_account = cgi_string(cgi, "nick_name")
+            local cgi_account = clean_meta_field(cgi_string(cgi, "nick_name"))
+            local final_account = cgi_account ~= "" and cgi_account or account
+            local final_author = pick_author({ cgi_string(cgi, "author"), author }, final_account)
             local cgi_cover = cgi_string(cgi, "cdn_url")
             local images = extract_cgi_images(cgi)
             return {
                 title = cgi_title ~= "" and cgi_title or title,
                 desc = desc,
                 cover = (cgi_cover ~= "" and cgi_cover) or cover or (images[1] or ""),
-                account = cgi_account ~= "" and cgi_account or account,
+                account = final_account,
+                author = final_author,
                 content = truncate(content),
                 images = images,
                 image_mode = "all",
@@ -483,6 +533,7 @@ local function parse_article(body)
         desc = desc,
         cover = cover,
         account = account,
+        author = author,
         content = truncate(content),
         images = extract_page_images(body),
         image_mode = "cover",
@@ -498,11 +549,13 @@ local function article_cache_get(e)
     local v = jn.cache.get(article_cache_key(e))
     if type(v) ~= "table" then return nil end
     if not v.summary then return nil end
-    -- 缓存结构升级：旧缓存无 account、无 cover 或图文支持前无 images，视为未命中重建
-    if not v.account or not v.cover or not v.images then return nil end
-    -- 恢复抓取期 meta（标题/公众号名/封面图/图片/图片模式），缓存命中时输出段完整
+    -- 缓存结构升级：旧缓存无 account、无 author 字段、无 cover 或图文支持前无 images，视为未命中重建
+    if not v.account or v.author == nil or not v.cover or not v.images then return nil end
+    -- 恢复抓取期 meta（标题/公众号名/独立作者/封面图/图片/图片模式），缓存命中时输出段完整
     -- 旧缓存没有 image_mode：按普通文章处理，只发封面
-    e.meta = { title = v.title or "", account = v.account or "", cover = v.cover or "", desc = "",
+    local acc = clean_meta_field(v.account or "")
+    local auth = normalize_author(v.author or "", acc)
+    e.meta = { title = v.title or "", account = acc, author = auth, cover = v.cover or "", desc = "",
                images = v.images or {}, image_mode = v.image_mode or "cover" }
     return v
 end
@@ -552,6 +605,7 @@ local function article_input_for_llm(e, idx)
     local s = "【文章 " .. idx .. "】"
     if m.title and m.title ~= "" then s = s .. "\n标题：" .. m.title end
     if m.account and m.account ~= "" then s = s .. "\n公众号：" .. m.account end
+    if m.author and m.author ~= "" then s = s .. "\n作者：" .. m.author end
     if m.desc and m.desc ~= "" then s = s .. "\n简介：" .. m.desc end
     s = s .. "\n链接：" .. e.url
     if m.content and m.content ~= "" then
@@ -572,10 +626,19 @@ local function compose_section(e)
         lines[#lines + 1] = "📰 " .. title .. WATERMARK -- 标题尾部附零宽水印（编码 WM_TEXT）
         watermark_attached = true
     end
-    -- 公众号名（来自 var nickname），抓不到则不显示该行；无标题时水印挂到公众号名行
+    -- 公众号名（及独立作者名：仅当作者非空且不同于公众号名时展示 "公众号 | 作者"）；无标题时水印挂到该行
     local account = (e.meta and e.meta.account) or ""
-    if account ~= "" then
-        lines[#lines + 1] = "📖 " .. account .. (not watermark_attached and WATERMARK or "")
+    local author = normalize_author((e.meta and e.meta.author) or "", account)
+    local source_line = ""
+    if account ~= "" and author ~= "" then
+        source_line = account .. " | " .. author
+    elseif account ~= "" then
+        source_line = account
+    elseif author ~= "" then
+        source_line = author
+    end
+    if source_line ~= "" then
+        lines[#lines + 1] = "📖 " .. source_line .. (not watermark_attached and WATERMARK or "")
         watermark_attached = true
     end
 
@@ -950,6 +1013,7 @@ function on_chat_response(req_id, content, err)
                     type = r.type and tostring(r.type) or "",
                     title = (e.meta and e.meta.title) or (r.title and tostring(r.title)) or "",
                     account = (e.meta and e.meta.account) or "",
+                    author = (e.meta and e.meta.author) or "",
                     cover = (e.meta and e.meta.cover) or "",
                     summary = r.summary and tostring(r.summary) or "",
                     images = (e.meta and e.meta.images) or {},

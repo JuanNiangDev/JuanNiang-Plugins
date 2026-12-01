@@ -1,5 +1,5 @@
 name: "repo-intro"
-version: "2.0.0"
+version: "2.0.1"
 author: "Redrock"
 description: "多平台代码仓库/Issue/PR/目录/代码自动总结插件（支持 GitHub / Gitee / GitLab / GitCode / AtomGit / Gitea 含 Codeberg，及自建实例）"
 entry: "main.lua"
