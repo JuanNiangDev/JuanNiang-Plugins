@@ -37,15 +37,18 @@ local function init_db()
         CREATE TABLE IF NOT EXISTS ]] .. TABLE_REPO_HISTORY .. [[ (
             id BIGSERIAL PRIMARY KEY,
             group_id BIGINT NOT NULL DEFAULT 0,
-            canon_key TEXT NOT NULL,
-            kind TEXT NOT NULL DEFAULT '',
-            url TEXT NOT NULL DEFAULT '',
+            repo_key TEXT NOT NULL,
+            kind TEXT NOT NULL DEFAULT 'github',
             name TEXT NOT NULL DEFAULT '',
-            content_text TEXT NOT NULL DEFAULT '',
+            url TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL DEFAULT '',
+            desc_cn TEXT NOT NULL DEFAULT '',
+            summary TEXT NOT NULL DEFAULT '',
+            card_text TEXT NOT NULL DEFAULT '',
             images_json TEXT NOT NULL DEFAULT '[]',
             created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
         );
-        CREATE INDEX IF NOT EXISTS idx_prih_key_grp ON ]] .. TABLE_REPO_HISTORY .. [[ (canon_key, group_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_prih_key_grp ON ]] .. TABLE_REPO_HISTORY .. [[ (repo_key, group_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_prih_created ON ]] .. TABLE_REPO_HISTORY .. [[ (created_at);
     ]]
     local _, err = jn.database.exec(sql)
@@ -57,19 +60,25 @@ end
 local function persist_history(gid, entry, text, images)
     if type(jn.database) ~= "table" or type(jn.database.exec) ~= "function" then return end
     if not entry or trim(text) == "" then return end
-    local ckey = tostring(entry.key or "")
-    local kind = tostring(entry.kind or "")
+    local owner = tostring(entry.owner or "")
+    local repo = tostring(entry.repo or "")
+    local rkey = ((owner ~= "" and repo ~= "") and (owner .. "/" .. repo) or tostring(entry.key or "")):lower()
+    local kind = tostring(entry.kind or "hf")
     local url = tostring(entry.url or "")
-    local name = tostring((entry.meta and entry.meta.name) or (tostring(entry.owner or "") .. "/" .. tostring(entry.repo or "")))
-    if ckey == "" then return end
+    local name = tostring((entry.meta and entry.meta.name) or (owner .. "/" .. repo))
+    local llm = type(entry.llm) == "table" and entry.llm or {}
+    local title = tostring(llm.title or "")
+    local desc_cn = tostring(llm.desc_cn or "")
+    local summary = tostring(llm.summary or "")
+    if rkey == "" then return end
     local img_json = jn.json.encode(images or {}) or "[]"
     pcall(jn.database.exec,
-        "DELETE FROM " .. TABLE_REPO_HISTORY .. " WHERE group_id = ? AND canon_key = ?",
-        { gid or 0, ckey })
+        "DELETE FROM " .. TABLE_REPO_HISTORY .. " WHERE group_id = ? AND repo_key = ?",
+        { gid or 0, rkey })
     local _, err = jn.database.exec(
         "INSERT INTO " .. TABLE_REPO_HISTORY ..
-        " (group_id, canon_key, kind, url, name, content_text, images_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, NOW())",
-        { gid or 0, ckey, kind, url, name, tostring(text), img_json })
+        " (group_id, repo_key, kind, name, url, title, desc_cn, summary, card_text, images_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW())",
+        { gid or 0, rkey, kind, name, url, title, desc_cn, summary, tostring(text), img_json })
     if err then
         jn.log.warn("[model-summary] 写入历史持久化失败: " .. tostring(err))
     end
