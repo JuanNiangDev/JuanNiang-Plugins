@@ -732,6 +732,71 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return #chunks
     end
 
+    local function build_forward_nodes(secs, uin, name)
+        local nodes = {}
+        local function push(c)
+            nodes[#nodes + 1] = { user_id = uin, nickname = name, content = c }
+        end
+        for _, s in ipairs(secs or {}) do
+            if #(s.items or {}) == 1 then
+                local it = s.items[1]
+                push(node_payload(s.title .. "\n" .. item_text(it), item_images(it)))
+            elseif #(s.items or {}) > 1 then
+                push(s.title)
+                for _, item in ipairs(s.items) do
+                    push(node_payload(item_text(item), item_images(item)))
+                end
+            end
+        end
+        return nodes
+    end
+
+    local function nodes_have_images(nodes)
+        for _, n in ipairs(nodes or {}) do
+            if type(n.content) == "table" then
+                for _, seg in ipairs(n.content) do
+                    if type(seg) == "table" and seg.type == "image" then return true end
+                end
+            end
+        end
+        return false
+    end
+
+    local function try_forward_batch(target_type, target_id, secs, uin, name, label)
+        local nodes = build_forward_nodes(secs, uin, name)
+        if #nodes == 0 then return false, "empty_nodes" end
+        local _, ferr = send_onebot_forward_sync(target_type, target_id, nodes)
+        if ferr == nil then return true, nil end
+
+        if nodes_have_images(nodes) then
+            local text_nodes = nodes_text_only(nodes, uin, name)
+            if #text_nodes > 0 then
+                local _, ferr2 = send_onebot_forward_sync(target_type, target_id, text_nodes)
+                if ferr2 == nil then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. label .. "合并转发带图失败，已降级为纯文本合并转发（不外层补图）: " .. tostring(ferr))
+                    return true, nil
+                end
+                ferr = ferr2
+            end
+        end
+        return false, ferr
+    end
+
+    local function send_batch_or_text(target_type, target_id, secs, uin, name, label)
+        local ok, ferr = try_forward_batch(target_type, target_id, secs, uin, name, label)
+        if ok then return 1 end
+        jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. label .. "合并转发失败，该部分改用合并文本: " .. tostring(ferr))
+        return send_nodes_as_text(target_type, target_id, build_forward_nodes(secs, uin, name))
+    end
+
+    local function filter_sections(secs, pred)
+        local out = {}
+        for _, s in ipairs(secs or {}) do
+            if pred(s) then out[#out + 1] = s end
+        end
+        return out
+    end
+
     function M.send_report(sections, target_type, target_id)
         if #sections == 0 then return 0, 0 end
         local mode = tostring(jn.config.get("report_mode") or "forward")
@@ -748,34 +813,49 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             end
             local uin = get_bot_uin()
             if uin <= 0 then uin = 1772023368 end
-            local nodes = {}
-            local function push(c)
-                nodes[#nodes + 1] = { user_id = uin, nickname = name, content = c }
-            end
-            for _, s in ipairs(sections) do
-                if #s.items == 1 then
-                    local it = s.items[1]
-                    push(node_payload(s.title .. "\n" .. item_text(it), item_images(it)))
-                else
-                    push(s.title)
-                    for _, item in ipairs(s.items) do
-                        push(node_payload(item_text(item), item_images(item)))
-                    end
-                end
-            end
-            local _, ferr = send_onebot_forward_sync(target_type, target_id, nodes)
-            if ferr == nil then return 1, #nodes end
+            local total_nodes = #build_forward_nodes(sections, uin, name)
 
-            local text_nodes = nodes_text_only(nodes, uin, name)
-            if #text_nodes > 0 then
-                local _, ferr2 = send_onebot_forward_sync(target_type, target_id, text_nodes)
-                if ferr2 == nil then
-                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发带图失败，已降级为纯文本合并转发（不外层补图）: " .. tostring(ferr))
-                    return 1, #text_nodes
+            -- 0 级：先试整包一次发出
+            local ok0, ferr0 = try_forward_batch(target_type, target_id, sections, uin, name, "整份日报")
+            if ok0 then return 1, total_nodes end
+
+            local news_secs = filter_sections(sections, function(s) return s.key == "news" end)
+            local non_news = filter_sections(sections, function(s) return s.key ~= "news" end)
+            local proj_secs = filter_sections(sections, function(s) return s.key == "projects" end)
+            local core_secs = filter_sections(sections, function(s) return s.key ~= "news" and s.key ~= "projects" end)
+
+            -- 第一级防御：分离新闻（news）到单独合并转发
+            if #news_secs > 0 and #non_news > 0 then
+                local ok_main, ferr_main = try_forward_batch(target_type, target_id, non_news, uin, name, "主报告(分离新闻)")
+                if ok_main then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 整包合并转发失败(" .. tostring(ferr0) .. ")，已触发一级分批：主报告与今日新闻分卡转发")
+                    local sent_news = send_batch_or_text(target_type, target_id, news_secs, uin, name, "今日新闻")
+                    return 1 + sent_news, total_nodes
                 end
+                ferr0 = ferr_main
             end
-            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发失败，改用合并文本: " .. tostring(ferr))
-            return send_nodes_as_text(target_type, target_id, nodes), #nodes
+
+            -- 第二级防御：若分离新闻后仍超限，再分离仓库（projects）并与新闻合并成新的合并转发
+            if #proj_secs > 0 and #core_secs > 0 then
+                jn.log.warn("[" .. common.PLUGIN_NAME .. "] 触发二级分批合并转发（拆分核心总结与开源项目/新闻）: " .. tostring(ferr0))
+                local sent = send_batch_or_text(target_type, target_id, core_secs, uin, name, "核心总结")
+                if #news_secs > 0 then
+                    local extra_secs = filter_sections(sections, function(s) return s.key == "projects" or s.key == "news" end)
+                    local ok_extra = try_forward_batch(target_type, target_id, extra_secs, uin, name, "开源项目+新闻")
+                    if ok_extra then
+                        sent = sent + 1
+                    else
+                        sent = sent + send_batch_or_text(target_type, target_id, proj_secs, uin, name, "开源项目")
+                        sent = sent + send_batch_or_text(target_type, target_id, news_secs, uin, name, "今日新闻")
+                    end
+                else
+                    sent = sent + send_batch_or_text(target_type, target_id, proj_secs, uin, name, "开源项目")
+                end
+                return sent, total_nodes
+            end
+
+            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发失败，改用合并文本: " .. tostring(ferr0))
+            return send_nodes_as_text(target_type, target_id, build_forward_nodes(sections, uin, name)), total_nodes
         end
 
         local count = 0
