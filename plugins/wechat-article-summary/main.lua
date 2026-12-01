@@ -709,7 +709,40 @@ local function via_text(target, text, quote_id)
     return jn.onebot11.send_private_msg(target.target_id, segs)
 end
 
--- 投递：≥ merge_threshold（默认 3）篇才合并转发，否则每篇一条普通消息（文本 + 封面）
+local function send_forward_sync(t, nodes)
+    if t.message_type == "group" then
+        return jn.onebot11.send_group_forward_msg_sync(t.target_id, nodes)
+    end
+    return jn.onebot11.send_private_forward_msg_sync(t.target_id, nodes)
+end
+
+local function nodes_without_images(nodes)
+    local out, removed = {}, false
+    for _, n in ipairs(nodes or {}) do
+        if type(n.content) == "table" then
+            local kept = {}
+            for _, seg in ipairs(n.content) do
+                if type(seg) == "table" and seg.type == "image" then
+                    removed = true
+                else
+                    kept[#kept + 1] = seg
+                end
+            end
+            if #kept > 0 then
+                out[#out + 1] = { user_id = n.user_id, nickname = n.nickname, content = kept }
+            end
+        elseif n.content ~= nil and n.content ~= "" then
+            out[#out + 1] = { user_id = n.user_id, nickname = n.nickname, content = n.content }
+        end
+    end
+    return out, removed
+end
+
+local function is_timeout_err(err)
+    return tostring(err or ""):lower():find("timeout", 1, true) ~= nil
+end
+
+-- 投递：≥ forward_min_count（默认 1）篇走合并转发；带图转发超时/失败先降级为纯文本合并转发，再失败才发普通消息
 -- merge_forward 关掉则永不合并转发；转发能力不可用时也走普通消息
 local function deliver(batch)
     local entries = {}
@@ -735,13 +768,25 @@ local function deliver(batch)
         for _, e in ipairs(entries) do
             nodes[#nodes + 1] = { user_id = uin, nickname = nick, content = section_segments(e) }
         end
-        local _, ferr
-        if t.message_type == "group" then
-            _, ferr = jn.onebot11.send_group_forward_msg_sync(t.target_id, nodes)
-        else
-            _, ferr = jn.onebot11.send_private_forward_msg_sync(t.target_id, nodes)
-        end
+        local _, ferr = send_forward_sync(t, nodes)
         if ferr == nil then return end
+
+        local text_nodes, removed = nodes_without_images(nodes)
+        if removed and #text_nodes > 0 then
+            local _, ferr2 = send_forward_sync(t, text_nodes)
+            if ferr2 == nil then
+                jn.log.warn("[wechat-article-summary] 合并转发带图失败，已降级为纯文本合并转发: " .. tostring(ferr))
+                return
+            end
+            if is_timeout_err(ferr2) then
+                jn.log.warn("[wechat-article-summary] 纯文本合并转发等待回包超时，按已投递处理以防重复: " .. tostring(ferr2))
+                return
+            end
+            ferr = ferr2
+        elseif is_timeout_err(ferr) then
+            jn.log.warn("[wechat-article-summary] 合并转发等待回包超时，按已投递处理以防重复: " .. tostring(ferr))
+            return
+        end
         jn.log.warn("[wechat-article-summary] 合并转发失败，改用普通消息: " .. tostring(ferr))
     end
 
