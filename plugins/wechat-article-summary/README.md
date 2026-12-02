@@ -70,7 +70,7 @@ https://mp.weixin.qq.com/s/-oL9KwQaOKgFPADxaPgFTQ
 | group_only | 仅群聊生效 | false |
 | cache_ttl | 总结结果缓存秒数 | 604800（7 天） |
 | max_content_chars | 送入 LLM 的正文最大字数 | 10000 |
-| llm_timeout | LLM 超时秒数 | 60 |
+| llm_timeout | 单篇 LLM 超时基准秒数（整批按 单篇 × 篇数 自适应） | 60 |
 | max_articles | 单条消息最多处理链接数 | 5 |
 | summary_min_chars | LLM 总结的最少字数 | 50 |
 | summary_max_chars | LLM 总结的最多字数 | 200 |

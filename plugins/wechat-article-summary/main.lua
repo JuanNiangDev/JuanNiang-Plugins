@@ -802,7 +802,8 @@ local function nodes_without_images(nodes)
 end
 
 local function is_timeout_err(err)
-    return tostring(err or ""):lower():find("timeout", 1, true) ~= nil
+    local s = tostring(err or ""):lower()
+    return s:find("timeout", 1, true) ~= nil or s:find("deadline exceeded", 1, true) ~= nil
 end
 
 -- 投递：≥ forward_min_count（默认 1）篇走合并转发；带图转发超时/失败先降级为纯文本合并转发，再失败才发普通消息
@@ -885,6 +886,22 @@ end
 -- LLM 上下文表：req_id → batch（llm.chat_async 回调不带 ctx）
 local llm_ctx = {}
 
+-- 单批 LLM 超时（秒）：单篇基准 llm_timeout（默认 60）× 篇数自适应
+local function batch_llm_timeout(count)
+    local per_article = math.max(1, cfg_num("llm_timeout", 60))
+    return per_article * math.max(1, tonumber(count) or 1)
+end
+
+local function submit_llm_chat(batch)
+    local timeout = batch.llm_timeout or batch_llm_timeout(#(batch.llm_usable or {}))
+    local rid = jn.llm.chat_async(batch.llm_messages, { timeout = timeout })
+    if not rid or rid == 0 then
+        return false
+    end
+    llm_ctx[rid] = batch
+    return true
+end
+
 -- 全部文章抓取就绪 → 单次 LLM 调用（防重复触发）
 local function start_llm(batch)
     if batch.llm_started then return end
@@ -909,15 +926,15 @@ local function start_llm(batch)
         { role = "system", content = llm_system_prompt() },
         { role = "user", content = table.concat(parts, "\n\n") },
     }
+    batch.llm_usable = usable
     batch.llm_messages = messages -- 失败重试复用
-    local rid = jn.llm.chat_async(messages, { timeout = cfg_num("llm_timeout", 60) })
-    if not rid or rid == 0 then
+    batch.llm_timeout = batch_llm_timeout(#usable)
+    if not submit_llm_chat(batch) then
         jn.log.warn("[wechat-article-summary] llm.chat_async 提交失败，降级为无摘要发送")
         compose_and_send(batch)
         return
     end
-    batch.llm_usable = usable
-    llm_ctx[rid] = batch
+    jn.log.info("[wechat-article-summary] 提交 LLM 总结: 篇数=" .. #usable .. " timeout=" .. batch.llm_timeout .. "s")
 end
 
 -- 全部抓取处理完毕时的检查点
@@ -980,18 +997,26 @@ function on_chat_response(req_id, content, err)
 
     local usable = batch.llm_usable or {}
     if err and err ~= "" then
-        -- Provider 瞬时失败（如网关 connection reset）重试最多 2 次
+        local timeout = batch.llm_timeout or batch_llm_timeout(#usable)
+        -- 客户端已等待完整 60×n 仍触发 deadline exceeded 时，不再重复整轮耗时；仅对非 deadline 瞬时错误做短暂退避重试
+        local is_deadline = tostring(err):lower():find("deadline exceeded", 1, true) ~= nil
         local tries = (batch.llm_retries or 0) + 1
-        if tries <= 2 and batch.llm_messages then
+        if not is_deadline and tries <= 2 and batch.llm_messages then
             batch.llm_retries = tries
-            local rid = jn.llm.chat_async(batch.llm_messages, { timeout = cfg_num("llm_timeout", 60) })
-            if rid and rid ~= 0 then
-                jn.log.warn("[wechat-article-summary] LLM 失败重试(" .. tries .. "/2): " .. tostring(err))
-                llm_ctx[rid] = batch
+            if jn.timer and jn.timer.after then
+                local delay = 2 * tries
+                local tid = jn.timer.after(delay, { action = "wx_llm_retry", batch = batch })
+                if tid and tid ~= 0 then
+                    jn.log.warn("[wechat-article-summary] LLM 失败，将在 " .. delay .. "s 后重试(" .. tries .. "/2, timeout=" .. timeout .. "s): " .. tostring(err))
+                    return
+                end
+            end
+            if submit_llm_chat(batch) then
+                jn.log.warn("[wechat-article-summary] LLM 失败重试(" .. tries .. "/2, timeout=" .. timeout .. "s): " .. tostring(err))
                 return
             end
         end
-        jn.log.warn("[wechat-article-summary] LLM 总结失败: " .. tostring(err))
+        jn.log.warn("[wechat-article-summary] LLM 总结失败(timeout=" .. timeout .. "s): " .. tostring(err))
         compose_and_send(batch)
         return
     end
@@ -1050,6 +1075,7 @@ end
 -- 构建批次：过滤缓存/在途去重，返回 entries 与需抓取的 index 列表
 local function build_batch(all)
     local entries, uncached = {}, {}
+    local dedup_ttl = batch_llm_timeout(#all)
     for _, e in ipairs(all) do
         local cached = article_cache_get(e)
         if cached then
@@ -1057,14 +1083,16 @@ local function build_batch(all)
             e.done = true
         else
             local dedup = jn.cache.get("dedup:" .. e.key)
-            local d = tonumber(dedup)
-            -- 缓存值非数字视为缺失（防污染）；去重窗口用 llm_timeout，
+            local ts_s, ttl_s = tostring(dedup or ""):match("^(%d+):?(%d*)$")
+            local d = tonumber(ts_s)
+            local active_ttl = (ttl_s ~= "" and tonumber(ttl_s)) or dedup_ttl
+            -- 缓存值非数字视为缺失（防污染）；去重窗口随批次 60×n 自适应，
             -- 保证在途标记覆盖整个 LLM 处理周期
-            if dedup and d and (os.time() - d < cfg_num("llm_timeout", 60)) then
+            if dedup and d and (os.time() - d < active_ttl) then
                 e.done = true
                 e.skipped = true -- 正在被其他消息处理，跳过
             else
-                jn.cache.set("dedup:" .. e.key, os.time(), cfg_num("llm_timeout", 60))
+                jn.cache.set("dedup:" .. e.key, tostring(os.time()) .. ":" .. tostring(dedup_ttl), dedup_ttl)
                 e.owned_dedup = true -- 本批次自己设置的去重标记，完成后只清自己的
                 uncached[#uncached + 1] = #entries + 1
             end
@@ -1137,12 +1165,18 @@ local function flush_buffer(key)
 end
 
 function on_timer_response(req_id, ctx, result, err)
-    if type(ctx) == "table" and ctx.action == "wx_batch_flush" then
+    if type(ctx) ~= "table" then return end
+    if ctx.action == "wx_batch_flush" then
         local b = BUF[ctx.key]
         -- 代际号不匹配说明期间收到新链接重设了窗口，或已攒满提前发出，旧 timer 空转
         if b and b.seq == ctx.seq then
             jn.log.info("[wechat-article-summary] 攒批窗口到点，发送 " .. #b.entries .. " 篇")
             flush_buffer(ctx.key)
+        end
+    elseif ctx.action == "wx_llm_retry" and ctx.batch then
+        if not submit_llm_chat(ctx.batch) then
+            jn.log.warn("[wechat-article-summary] LLM 退避重试提交失败，降级为无摘要发送")
+            compose_and_send(ctx.batch)
         end
     end
 end

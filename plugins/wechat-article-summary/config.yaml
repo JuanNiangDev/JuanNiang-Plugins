@@ -56,8 +56,8 @@ configs:
 
   - key: llm_timeout
     type: string
-    label: LLM 超时（秒）
-    description: 调用主程序 LLM 的超时秒数，默认 60
+    label: 单篇 LLM 超时基准（秒）
+    description: 单篇文章的 LLM 基准超时秒数，默认 60；整批总超时按 基准 × 篇数 自适应（如 10 篇为 600 秒）
     default: "60"
 
   - key: max_articles
