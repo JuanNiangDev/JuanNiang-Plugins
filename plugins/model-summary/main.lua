@@ -372,10 +372,40 @@ local function send_batch(batch)
     if t.reply_quote and t.message_id ~= nil and tostring(t.message_id) ~= "" then
         table.insert(segs, 1, { type = "reply", data = { id = tostring(t.message_id) } })
     end
-    if t.message_type == "group" then
-        jn.onebot11.send_group_msg(t.target_id, segs)
-    else
-        jn.onebot11.send_private_msg(t.target_id, segs)
+    local text_segs, has_img = {}, false
+    for _, seg in ipairs(segs) do
+        if type(seg) == "table" and seg.type == "image" then
+            has_img = true
+        else
+            text_segs[#text_segs + 1] = seg
+        end
+    end
+    local sent_done = false
+    if has_img then
+        local sync_fn = (t.message_type == "group") and jn.onebot11.send_group_msg_sync
+            or jn.onebot11.send_private_msg_sync
+        if sync_fn then
+            local ok, serr = sync_fn(t.target_id, segs)
+            if ok then
+                sent_done = true
+            else
+                local s = tostring(serr or ""):lower()
+                if s:find("timeout", 1, true) or s:find("deadline exceeded", 1, true) then
+                    jn.log.warn("[model-summary] 图文发送响应超时，跳过纯文本降级防双发: " .. tostring(serr))
+                    sent_done = true
+                else
+                    jn.log.warn("[model-summary] 封面/卡片发送失败，直接发送纯文本总结（不补发图片）: " .. tostring(serr))
+                    segs = text_segs
+                end
+            end
+        end
+    end
+    if not sent_done then
+        if t.message_type == "group" then
+            jn.onebot11.send_group_msg(t.target_id, segs)
+        else
+            jn.onebot11.send_private_msg(t.target_id, segs)
+        end
     end
     local gid = (t.message_type == "group") and (tonumber(t.target_id) or 0) or 0
     for _, item in ipairs(persisted) do

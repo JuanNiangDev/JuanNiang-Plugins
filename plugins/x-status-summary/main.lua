@@ -899,16 +899,35 @@ local function finish(batch)
     for _, repo in ipairs(batch.repos or {}) do
         local owner_blocked = repo.entry and (repo.entry.blocked or (repo.entry.llm_failed and comp_on))
         if repo.meta and not owner_blocked then
-            local rs = {}
-            if reply_seg then rs[#rs + 1] = reply_seg end
-            rs[#rs + 1] = { type = "text", data = { text = compose_repo(repo) } }
+            local rs, text_only = {}, {}
+            if reply_seg then
+                rs[#rs + 1] = reply_seg
+                text_only[#text_only + 1] = reply_seg
+            end
+            local body_seg = { type = "text", data = { text = compose_repo(repo) } }
+            rs[#rs + 1] = body_seg
+            text_only[#text_only + 1] = body_seg
+            local has_card = false
             if repo.card_url and repo.card_url ~= "" then
                 local cf = repo.card_url
                 -- OneBot 在另一个容器：127.0.0.1:5275 不可达，换成 docker 内网服务名
                 cf = cf:gsub("http://127%.0%.0%.1:5275", "http://t2i:8999")
                 rs[#rs + 1] = { type = "image", data = { file = cf } }
+                has_card = true
             end
-            send_segments(batch, rs)
+            if has_card then
+                local ok, err = send_segments_sync(batch, rs)
+                if not ok then
+                    if is_send_timeout_err(err) then
+                        jn.log.warn("[x-status] 仓库卡片发送响应超时，跳过纯文本降级防双发 key=" .. tostring(repo.key) .. " err=" .. tostring(err))
+                    else
+                        jn.log.warn("[x-status] 仓库卡片发送失败，降级纯文本（不补发图片） key=" .. tostring(repo.key) .. " err=" .. tostring(err))
+                        send_segments(batch, text_only)
+                    end
+                end
+            else
+                send_segments(batch, rs)
+            end
         end
     end
 

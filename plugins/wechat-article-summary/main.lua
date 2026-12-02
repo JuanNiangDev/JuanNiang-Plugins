@@ -854,17 +854,44 @@ local function deliver(batch)
         jn.log.warn("[wechat-article-summary] 合并转发失败，改用普通消息: " .. tostring(ferr))
     end
 
-    -- 普通转发：每篇一条消息（文本总结 + 封面），首条带引用
+    -- 普通转发：每篇一条消息（文本总结 + 封面），首条带引用；封面失败时直接发纯文本总结，不补发图片
     for i, e in ipairs(entries) do
         local segs = section_segments(e)
         if i == 1 and t.reply_quote and t.message_id ~= nil
             and tostring(t.message_id) ~= "" and tostring(t.message_id) ~= "0" then
             table.insert(segs, 1, { type = "reply", data = { id = tostring(t.message_id) } })
         end
-        if t.message_type == "group" then
-            jn.onebot11.send_group_msg(t.target_id, segs)
-        else
-            jn.onebot11.send_private_msg(t.target_id, segs)
+        local text_segs, has_img = {}, false
+        for _, seg in ipairs(segs) do
+            if type(seg) == "table" and seg.type == "image" then
+                has_img = true
+            else
+                text_segs[#text_segs + 1] = seg
+            end
+        end
+        local sent_done = false
+        if has_img then
+            local sync_fn = (t.message_type == "group") and jn.onebot11.send_group_msg_sync
+                or jn.onebot11.send_private_msg_sync
+            if sync_fn then
+                local ok, serr = sync_fn(t.target_id, segs)
+                if ok then
+                    sent_done = true
+                elseif is_timeout_err(serr) then
+                    jn.log.warn("[wechat-article-summary] 图文普通消息等待回包超时，按已投递处理以防重复: " .. tostring(serr))
+                    sent_done = true
+                else
+                    jn.log.warn("[wechat-article-summary] 封面发送失败，直接发纯文本总结（不补发图片）: " .. tostring(serr))
+                    segs = text_segs
+                end
+            end
+        end
+        if not sent_done then
+            if t.message_type == "group" then
+                jn.onebot11.send_group_msg(t.target_id, segs)
+            else
+                jn.onebot11.send_private_msg(t.target_id, segs)
+            end
         end
     end
 end

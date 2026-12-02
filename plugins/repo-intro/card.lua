@@ -269,6 +269,37 @@ return function(jn, common, deps)
         return segs, persisted
     end
 
+    local function send_with_text_fallback(t, segments)
+        local text_segs, has_img = {}, false
+        for _, seg in ipairs(segments) do
+            if type(seg) == "table" and seg.type == "image" then
+                has_img = true
+            else
+                text_segs[#text_segs + 1] = seg
+            end
+        end
+        if has_img then
+            local sync_fn = (t.message_type == "group") and jn.onebot11.send_group_msg_sync
+                or jn.onebot11.send_private_msg_sync
+            if sync_fn then
+                local ok, serr = sync_fn(t.target_id, segments)
+                if ok then return end
+                local s = tostring(serr or ""):lower()
+                if s:find("timeout", 1, true) or s:find("deadline exceeded", 1, true) then
+                    jn.log.warn("[repo-intro] 图文发送响应超时，跳过纯文本降级防双发: " .. tostring(serr))
+                    return
+                end
+                jn.log.warn("[repo-intro] 封面/图片发送失败，直接发送纯文本总结（不补发图片）: " .. tostring(serr))
+                segments = text_segs
+            end
+        end
+        if t.message_type == "group" then
+            jn.onebot11.send_group_msg(t.target_id, segments)
+        else
+            jn.onebot11.send_private_msg(t.target_id, segments)
+        end
+    end
+
     function M.compose_and_send(batch)
         for _, e in ipairs(batch.entries) do
             if e.owned_dedup then jn.cache.del("dedup:" .. e.key) end
@@ -279,11 +310,7 @@ return function(jn, common, deps)
             if t.reply_quote and t.message_id ~= nil and tostring(t.message_id) ~= "" then
                 table.insert(segments, 1, { type = "reply", data = { id = tostring(t.message_id) } })
             end
-            if t.message_type == "group" then
-                jn.onebot11.send_group_msg(t.target_id, segments)
-            else
-                jn.onebot11.send_private_msg(t.target_id, segments)
-            end
+            send_with_text_fallback(t, segments)
             if persisted and deps.persist_repo_history then
                 local gid = (t.message_type == "group") and (tonumber(t.target_id) or 0) or 0
                 for _, item in ipairs(persisted) do
