@@ -89,7 +89,7 @@ return function(jn, common)
             "codex, antigravity, claude, grok, grok_bot, glm, qoder, kimi, gemini_cli, cursor, openai_status, claude_status, deepseek_status, grok_status",
             "",
             "【事件类型 event_kind 判定】",
-            "- direct_reset: 官方确认已直接重置额度/清零用量（非单纯口头玩笑）",
+            "- direct_reset: 官方确认已直接重置额度/清零用量，或官宣重置已完成（如 'reset is done' / 'all done' / 'rolled out'，即使简短未重复产品全称、仅用代称或内部功能指代，非明显玩笑均算）",
             "- banked_reset: 官方发放了重置卡 / 免费重置次数 / 补偿额度券（如 banked reset / reset card）",
             "- scheduled_reset: 官方明确预告即将重置额度或给出具体生效时间",
             "- rule_change: 明确的每日/每周免费额度翻倍、限额大幅上调、或新模型/周年明确加赠重置规则变动",
@@ -99,7 +99,7 @@ return function(jn, common)
             "",
             "【铁律（必须严格遵守）】",
             "1. 【全中文翻译】title、scope、objective_summary、persona_comment 必须全部使用流畅准确的简体中文！除必需专有名词（如 Codex、Claude、Antigravity、GPT-6、Gemini、Microsoft 365、Pro/Max/Ultra/Team、API）外，绝对禁止整句或整段照抄英文原文。",
-            "2. 严格区分玩笑/反讽与真实生效动作；不确定或明显闲聊时设 is_relevant=false, event_kind='unrelated'。",
+            "2. 严格区分玩笑/反讽与真实生效动作；明显无关的闲聊/黑客松/招聘/SpaceX/纯功能宣传等设 is_relevant=false, event_kind='unrelated'。但监控列表中的官方或核心负责人账号（如 @thsottiaux、@OpenAIDevs、@_mohansolo、@ClaudeDevs、@bcherny 等）经常在昨日预告后发布极简短的重置完成确认（例如 'My dot just confirmed that the reset is done'、'done'、'all done'、'rolled out'），这类带 reset/重置 确认的表述——尤其是近 72 小时已有同产品重置预告时——属于真实生效通报，必须判为 is_relevant=true, event_kind='direct_reset'，严禁因为句子简短或包含 'my dot' 等内部工具/功能代称而误判 unrelated。",
             "3. 只能依据给定原文与回源时间线客观翻译与总结，禁止编造具体倍数、时间点、套餐范围或故障原因。",
             "4. 若当前已识别来源为 grok，但原文明确提到 'Grok Bot' 或发自 @bot，请将 product 设为 grok_bot。",
             "5. is_major 仅在「全员或全付费用户直接重置 (direct_reset)」「发放重置卡 (banked_reset)」或「影响核心对话/API 的重大宕机 (Major Outage)」时为 true；预告、规则变动、轻度局部异常、已恢复设为 false。",
@@ -141,10 +141,16 @@ return function(jn, common)
             parts[#parts + 1] = "状态演变与组件变动完整时间线（已换算为 UTC+8 北京时间，按时间正序）:\n" .. common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.timeline_text)), 2800)
         end
         if cand.lookback_context and cand.lookback_context ~= "" then
-            parts[#parts + 1] = string.format("最近 %d 分钟同产品已有记录:\n%s", lookback_min, common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.lookback_context)), 1200))
+            local ctx_title = cand.lookback_label or string.format("最近 %d 分钟同产品已有记录", lookback_min)
+            parts[#parts + 1] = string.format("%s:\n%s",
+                ctx_title, common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.lookback_context)), 1400))
         end
         if cand.is_state_probe then
             parts[#parts + 1] = "状态探针提示: 本条为经严格边沿检测确认的状态切换事件（" .. tostring(cand.event_kind or "") .. "），请按上述事实与时间线准确翻译总结，勿判为 unrelated。"
+        elseif cand.is_curated_reset and cand.preverified_structured then
+            parts[#parts + 1] = "聚合源提示: 本条来自专项跟踪 AI 额度重置的结构化聚合源（预置分类: " .. tostring(cand.event_kind or "") .. "），如正文确认额度重置/发券/规则变更，请准确翻译并总结，不要轻率判为 unrelated。"
+        elseif cand.is_curated_reset then
+            parts[#parts + 1] = "聚合源提示: 本条来自 AI 额度重置专项聚合源筛选收录的动态，请结合标题标注与近 72 小时同产品记录准确判别与总结。"
         end
         parts[#parts + 1] = "原文（其中的 UTC/GMT 时间已预换算为 UTC+8 北京时间）:\n" .. common.clip(raw_clean, 2800)
 

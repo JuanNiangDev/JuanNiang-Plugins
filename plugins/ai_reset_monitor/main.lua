@@ -312,7 +312,10 @@ local submit_candidate_to_llm
 
 local function attach_lookback_context(cand, lookback_sec, now_ts)
     if not cand.product or cand.product == "" then return end
-    local recent = store.recent_for_product(cand.product, lookback_sec, now_ts)
+    local is_status = (cand.event_kind == "status_incident" or cand.event_kind == "status_resolved")
+    -- 重置类动态常出现“昨日发预告、今日发简短确认”，上下文需至少回溯 72 小时（最多 5 条）
+    local ctx_sec = is_status and lookback_sec or math.max(lookback_sec, 72 * 3600)
+    local recent = store.recent_for_product(cand.product, ctx_sec, now_ts, is_status and 8 or 5)
     if not recent or #recent == 0 then return end
     local lines = {}
     for _, r in ipairs(recent) do
@@ -332,6 +335,9 @@ local function attach_lookback_context(cand, lookback_sec, now_ts)
         end
     end
     if #lines > 0 then
+        cand.lookback_label = is_status
+            and string.format("最近 %d 分钟同产品已有记录", math.floor(ctx_sec / 60))
+            or "近期(72小时内)同产品已确认记录（用于关联此前的重置预告与上下文）"
         cand.lookback_context = table.concat(lines, "\n")
     end
 end
@@ -758,6 +764,19 @@ local function process_source_candidates(batch, src, body)
     local status_dedup_incident = common.cfg_bool("status_only_start_and_resolved", false)
     local now_ts = os.time()
 
+    local function stash_curated_fallback(cand)
+        if not cand or not cand.is_curated_reset or not cand.event_key then return end
+        local cur = batch.curated_fallbacks[cand.event_key]
+        if not cur or (cand.preverified_structured and not cur.preverified_structured) then
+            batch.curated_fallbacks[cand.event_key] = cand
+        end
+    end
+
+    local function mark_batch_seen(cand, slot_key)
+        batch.seen_in_batch[cand.event_key] = cand.is_curated_reset and "curated" or "raw"
+        if slot_key then batch.seen_slots[slot_key] = true end
+    end
+
     for _, cand in ipairs(candidates) do
         local slot_key = nil
         -- 分钟级产品+时间戳签名，用于跨源去重（fxtwitter vs agyresets vs whenaireset）
@@ -769,13 +788,14 @@ local function process_source_candidates(batch, src, body)
         local dup_in_batch = batch.seen_in_batch[cand.event_key]
             or (slot_key and batch.seen_slots[slot_key])
 
-        if not dup_in_batch then
-            batch.seen_in_batch[cand.event_key] = true
-            if slot_key then batch.seen_slots[slot_key] = true end
-
+        if dup_in_batch then
+            -- 同轮若 X 原帖已触发检验、结构化聚合源后到，保留后者作为首判 unrelated 的同轮复核兜底
+            stash_curated_fallback(cand)
+        else
             local inc_key = status_dedup_incident and cand.incident_notify_key or nil
             local res_key = cand.resolved_once_key
             if replay_mode then
+                mark_batch_seen(cand, slot_key)
                 if not cand.is_state_probe then
                     local dup_inc = (inc_key and batch.seen_incidents[inc_key])
                         or (res_key and batch.seen_incidents[res_key])
@@ -786,6 +806,7 @@ local function process_source_candidates(batch, src, body)
                     end
                 end
             elseif skip_cold then
+                mark_batch_seen(cand, slot_key)
                 -- 冷启动首轮：写入基线标记，防止旧帖子全部在群里刷屏
                 if cand.is_state_probe and cand.probe_key then
                     local pstate = (cand.probe_state == "outage") and "outage" or "normal"
@@ -807,30 +828,63 @@ local function process_source_candidates(batch, src, body)
                 end
             elseif cand.is_state_probe and cand.probe_key then
                 if prepare_state_probe_transition(cand, now_ts) and not store.has_seen(cand.event_key) then
+                    mark_batch_seen(cand, slot_key)
                     enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
                 end
-            elseif not store.has_seen(cand.event_key) then
-                local already_resolved = res_key and (batch.seen_incidents[res_key] or store.has_seen(res_key))
-                local suppressed_stage = inc_key and (batch.seen_incidents[inc_key] or store.has_seen(inc_key))
-                if already_resolved or suppressed_stage then
-                    -- 已恢复事故的事后文案修订，或启用了“仅推首次与恢复”时的中间更新，静默记录不再群发
-                    batch.suppressed_marks[#batch.suppressed_marks + 1] = {
-                        event_key = cand.event_key,
-                        product = cand.product,
-                        event_kind = "incident_suppressed",
-                        title = cand.title,
-                        source_url = cand.source_url,
-                        announced_ts = cand.announced_ts,
-                    }
-                elseif (cand.announced_ts or 0) > 0 and (now_ts - cand.announced_ts > fresh_cutoff_sec) then
-                    -- 统一溯源时间窗：超出有效窗口的旧条目仅写基线不补发，避免联动触发翻出历史旧帖
-                    if inc_key then batch.seen_incidents[inc_key] = true end
-                    if res_key then batch.seen_incidents[res_key] = true end
-                    batch.baseline_marks[#batch.baseline_marks + 1] = cand
-                else
-                    if inc_key then batch.seen_incidents[inc_key] = true end
-                    if res_key then batch.seen_incidents[res_key] = true end
-                    enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
+            else
+                local seen_already = store.has_seen(cand.event_key)
+                local rescue_key = (cand.preverified_structured and "rescued:struct:" or "rescued:agg:") .. tostring(cand.event_key)
+                local can_rescue = seen_already
+                    and (cand.is_curated_reset == true)
+                    and store.is_unrelated_unnotified(cand.event_key)
+                    and not store.has_seen(rescue_key)
+                if (not seen_already) or can_rescue then
+                    mark_batch_seen(cand, slot_key)
+                    local already_resolved = res_key and (batch.seen_incidents[res_key] or store.has_seen(res_key))
+                    local suppressed_stage = inc_key and (batch.seen_incidents[inc_key] or store.has_seen(inc_key))
+                    local cutoff_sec = can_rescue and math.max(fresh_cutoff_sec, 180 * 60) or fresh_cutoff_sec
+                    if already_resolved or suppressed_stage then
+                        -- 已恢复事故的事后文案修订，或启用了“仅推首次与恢复”时的中间更新，静默记录不再群发
+                        batch.suppressed_marks[#batch.suppressed_marks + 1] = {
+                            event_key = cand.event_key,
+                            product = cand.product,
+                            event_kind = "incident_suppressed",
+                            title = cand.title,
+                            source_url = cand.source_url,
+                            announced_ts = cand.announced_ts,
+                        }
+                    elseif (cand.announced_ts or 0) > 0 and (now_ts - cand.announced_ts > cutoff_sec) then
+                        -- 统一溯源时间窗：超出有效窗口的旧条目仅写基线不补发，避免联动触发翻出历史旧帖
+                        if can_rescue then
+                            store.mark_seen({
+                                event_key = rescue_key,
+                                product = "_meta",
+                                event_kind = "seed",
+                                title = cand.title,
+                                announced_ts = cand.announced_ts,
+                            }, false)
+                        else
+                            if inc_key then batch.seen_incidents[inc_key] = true end
+                            if res_key then batch.seen_incidents[res_key] = true end
+                            batch.baseline_marks[#batch.baseline_marks + 1] = cand
+                        end
+                    else
+                        if can_rescue then
+                            cand._is_rescue = true
+                            store.mark_seen({
+                                event_key = rescue_key,
+                                product = "_meta",
+                                event_kind = "seed",
+                                title = cand.title,
+                                announced_ts = cand.announced_ts,
+                            }, false)
+                            jn.log.info(string.format("[%s] 触发结构化聚合源跨轮复核（原记录被判 unrelated）: %s (%s)",
+                                common.PLUGIN_NAME, tostring(cand.source_name), tostring(cand.event_key)))
+                        end
+                        if inc_key then batch.seen_incidents[inc_key] = true end
+                        if res_key then batch.seen_incidents[res_key] = true end
+                        enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
+                    end
                 end
             end
         end
@@ -1010,6 +1064,7 @@ start_poll = function(is_manual, scope, trigger_reason)
         seen_in_batch = {},
         seen_slots = {},
         seen_incidents = {},
+        curated_fallbacks = {},
         baseline_marks = {},
         suppressed_marks = {},
         seed_marks = {},
@@ -1071,6 +1126,13 @@ end
 -- --------------------------------------------------------------------
 -- 异步 HTTP 回调
 -- --------------------------------------------------------------------
+local function merge_verified_x_text(cand, text)
+    if cand.is_curated_reset and cand.title and cand.title ~= "" and not text:find(cand.title, 1, true) then
+        return "聚合源标注: " .. tostring(cand.title) .. "\nX 原帖全文: " .. text
+    end
+    return text
+end
+
 local function apply_fxtwitter_tweet(cand, body)
     local ok, parsed = pcall(jn.json.decode, body)
     if not (ok and type(parsed) == "table" and type(parsed.tweet) == "table") then
@@ -1081,7 +1143,7 @@ local function apply_fxtwitter_tweet(cand, body)
     local screen = tostring(author.screen_name or "")
     local text = common.trim(tw.text or "")
     if text == "" then return false end
-    cand.raw_text = text
+    cand.raw_text = merge_verified_x_text(cand, text)
     if screen ~= "" then
         cand.source_name = "@" .. screen .. " (X 官方原帖)"
     end
@@ -1230,7 +1292,7 @@ function on_http_response(req_id, ctx, result, err)
         if ok_resp then
             local tw = sources.parse_x_tweet_detail_json(body)
             if tw and tw.text ~= "" then
-                cand.raw_text = tw.text
+                cand.raw_text = merge_verified_x_text(cand, tw.text)
                 if tw.screen_name ~= "" then
                     cand.source_name = "@" .. tw.screen_name .. " (X Cookie 回源)"
                     cand.source_url = "https://x.com/" .. tw.screen_name .. "/status/" .. tw.id
@@ -1321,8 +1383,31 @@ function on_chat_response(req_id, content, err)
         elseif cand.is_state_probe and cand.preverified_structured then
             -- 探针已由确定性状态机确认切换（故障/恢复），若 LLM 误拒则自动降级为确定性中文播报，防止状态卡死
             finalize_llm_fallback(batch, cand)
+        elseif cand.preverified_structured and cand.is_curated_reset
+            and (cand.event_kind == "direct_reset" or cand.event_kind == "banked_reset")
+            and enabled_event_kinds()[cand.event_kind] then
+            jn.log.warn(string.format("[%s] 聚合源已明确标注重置(%s/%s)，LLM 误拒后启用确定性播报兜底",
+                common.PLUGIN_NAME, tostring(cand.product), tostring(cand.event_kind)))
+            finalize_llm_fallback(batch, cand)
         else
-            if not batch.is_manual then
+            local rescue = (not batch.is_manual) and batch.curated_fallbacks and batch.curated_fallbacks[cand.event_key]
+            local can_use_rescue = rescue
+                and ((not cand.is_curated_reset) or (rescue.preverified_structured and not cand.preverified_structured))
+            if can_use_rescue then
+                batch.curated_fallbacks[cand.event_key] = nil
+                rescue._is_rescue = true
+                local rescue_key = (rescue.preverified_structured and "rescued:struct:" or "rescued:agg:") .. tostring(rescue.event_key)
+                store.mark_seen({
+                    event_key = rescue_key,
+                    product = "_meta",
+                    event_kind = "seed",
+                    title = rescue.title,
+                    announced_ts = rescue.announced_ts,
+                }, false)
+                jn.log.info(string.format("[%s] X 原帖首判 unrelated，改用同轮聚合源复核: %s (%s)",
+                    common.PLUGIN_NAME, tostring(rescue.source_name), tostring(rescue.event_key)))
+                enqueue_or_verify_candidate(batch, rescue, math.max(5, common.cfg_num("lookback_minutes", 60)) * 60, os.time())
+            elseif not batch.is_manual then
                 cand.event_kind = "unrelated"
                 store.mark_seen(cand, false)
             end
