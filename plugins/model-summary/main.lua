@@ -22,6 +22,7 @@ end
 
 local common = require("common")(jn)
 local modeldb = require("modeldb")(jn)
+local collection = require("collection")(jn, common, modeldb)
 
 local cfg_bool = common.cfg_bool
 local cfg_num = common.cfg_num
@@ -106,6 +107,7 @@ local function parse_urls(raw)
     if not raw or raw == "" then return {} end
     local enable_hf = cfg_bool("enable_huggingface", true)
     local enable_ms = cfg_bool("enable_modelscope", true)
+    local enable_col = cfg_bool("enable_collections", true)
     local seen, entries = {}, {}
 
     for full_url in raw:gmatch("https?://[^%s\"'<>%]%)]+") do
@@ -118,7 +120,9 @@ local function parse_urls(raw)
 
             if enable_hf and (hlow == "huggingface.co" or hlow == "hf-mirror.com") then
                 local sub, owner, repo = "models", nil, nil
-                if #parts >= 3 and (parts[1] == "datasets" or parts[1] == "spaces") then
+                if enable_col and #parts >= 3 and parts[1] == "collections" then
+                    sub, owner, repo = "collections", parts[2], parts[3]
+                elseif #parts >= 3 and (parts[1] == "datasets" or parts[1] == "spaces") then
                     sub, owner, repo = parts[1], parts[2], parts[3]
                 elseif #parts >= 2 and not HF_RESERVED[parts[1]:lower()] then
                     sub, owner, repo = "models", parts[1], parts[2]
@@ -134,15 +138,22 @@ local function parse_urls(raw)
                         }
                     end
                 end
-            elseif enable_ms and hlow == "modelscope.cn" then
-                if #parts >= 3 and (parts[1] == "models" or parts[1] == "datasets" or parts[1] == "studios") then
-                    local sub, owner, repo = parts[1], parts[2], parts[3]
-                    local key = "ms:" .. sub .. ":" .. owner .. "/" .. repo
+            elseif enable_ms and (hlow == "modelscope.cn" or hlow == "modelscope.ai") then
+                local kind = (hlow == "modelscope.ai") and "ms_ai" or "ms"
+                local base_url = "https://" .. common.ms_host(kind)
+                local sub, owner, repo = nil, nil, nil
+                if enable_col and #parts >= 3 and parts[1] == "collections" then
+                    sub, owner, repo = "collections", parts[2], parts[3]
+                elseif #parts >= 3 and (parts[1] == "models" or parts[1] == "datasets" or parts[1] == "studios") then
+                    sub, owner, repo = parts[1], parts[2], parts[3]
+                end
+                if sub and owner and repo and owner ~= "" and repo ~= "" then
+                    local key = kind .. ":" .. sub .. ":" .. owner .. "/" .. repo
                     if not seen[key] then
                         seen[key] = true
                         entries[#entries + 1] = {
-                            kind = "ms", sub = sub, owner = owner, repo = repo, key = key,
-                            url = "https://modelscope.cn/" .. sub .. "/" .. owner .. "/" .. repo,
+                            kind = kind, sub = sub, owner = owner, repo = repo, key = key,
+                            url = base_url .. "/" .. sub .. "/" .. owner .. "/" .. repo,
                         }
                     end
                 end
@@ -198,6 +209,37 @@ local function ms_headers()
     local tok = cfg_string("ms_token", "")
     if tok ~= "" then h["Authorization"] = "Bearer " .. tok end
     return h
+end
+
+local function platform_host(kind)
+    if kind == "hf" then return hf_host() end
+    return common.ms_host(kind)
+end
+
+local function platform_proxy(kind)
+    if kind == "hf" then return hf_proxy() end
+    if kind == "ms_ai" and cfg_bool("ms_ai_proxy", false) then
+        local p = cfg_string("proxy", "")
+        return (p ~= "") and p or nil
+    end
+    return nil
+end
+
+local function platform_headers(kind)
+    if kind == "hf" then return hf_headers() end
+    return ms_headers()
+end
+
+local function should_embed_avatar(kind)
+    return kind == "hf" or (kind == "ms_ai" and cfg_bool("ms_ai_proxy", false))
+end
+
+local function avatar_fetch_proxy(kind)
+    if kind == "hf" then
+        local p = cfg_string("proxy", "")
+        return (p ~= "") and p or nil
+    end
+    return platform_proxy(kind)
 end
 
 local function normalize_hf_avatar(url)
@@ -343,7 +385,7 @@ local function llm_system_prompt()
 end
 
 local function model_input_for_llm(e, idx)
-    local parts = { string.format("【资源 %d · 平台=%s · 类别=%s】", idx, e.kind == "ms" and "ModelScope" or "Hugging Face", tostring(e.sub)) }
+    local parts = { string.format("【资源 %d · 平台=%s · 类别=%s】", idx, common.platform_label(e.kind), tostring(e.sub)) }
     local m = e.meta or {}
     parts[#parts + 1] = "名称：" .. (m.name or (e.owner .. "/" .. e.repo))
     parts[#parts + 1] = "链接：" .. e.url
@@ -357,6 +399,9 @@ local function model_input_for_llm(e, idx)
 end
 
 local function compose_section(e)
+    if e.sub == "collections" then
+        return collection.compose_text(e)
+    end
     local lines = {}
     local m = e.meta or {}
     local name = m.name or (e.owner .. "/" .. e.repo)
@@ -455,11 +500,75 @@ end
 -- --------------------------------------------------------------------
 local card_ctx = {}
 
+local function slim_collection_for_cache(col)
+    if type(col) ~= "table" then return nil end
+    local function slim_list(arr)
+        local out = {}
+        for _, it in ipairs(arr or {}) do
+            out[#out + 1] = { repo = it.repo, id = it.id }
+        end
+        return out
+    end
+    local fams = {}
+    for _, f in ipairs(col.families or {}) do
+        local rr = f.rep_ref
+        local slim_rr = nil
+        if rr then
+            local rm = type(rr.meta) == "table" and rr.meta or {}
+            slim_rr = {
+                owner = rr.owner,
+                repo = rr.repo,
+                id = rr.id,
+                pipeline = rr.pipeline,
+                downloads = rr.downloads,
+                likes = rr.likes,
+                ctx = rr.ctx,
+                meta = {
+                    name = rm.name,
+                    pipeline = rm.pipeline,
+                    license = rm.license,
+                    downloads = rm.downloads,
+                    likes = rm.likes,
+                    size = rm.size,
+                    params = rm.params,
+                    ctx = rm.ctx or rr.ctx,
+                },
+            }
+        end
+        fams[#fams + 1] = {
+            key = f.key,
+            name = f.name,
+            items = slim_list(f.items),
+            quant_tags = f.quant_tags or {},
+            stage_tags = f.stage_tags or {},
+            downloads = f.downloads or 0,
+            likes = f.likes or 0,
+            rep_ref = slim_rr,
+        }
+    end
+    return {
+        title = col.title,
+        desc = col.desc,
+        owner_name = col.owner_name,
+        avatar_url = col.avatar_url,
+        total_count = col.total_count,
+        total_downloads = col.total_downloads or 0,
+        total_likes = col.total_likes or 0,
+        models = slim_list(col.models),
+        datasets = slim_list(col.datasets),
+        spaces = slim_list(col.spaces),
+        families = fams,
+    }
+end
+
 local function finish_cards(batch)
     for idx, ct in pairs(batch.pending_content or {}) do
         local e = batch.llm_usable and batch.llm_usable[idx]
         if e and common.has_valid_llm(e) then
             ct.card_url = e.card_url or ""
+            if e.sub == "collections" and e.collection then
+                ct.collection = slim_collection_for_cache(e.collection)
+            end
             if not e._group_sanitized then
                 model_cache_set(e, ct)
             end
@@ -491,7 +600,10 @@ local function start_cards(batch)
     local pending = 0
     for idx, e in ipairs(usable) do
         if e._group_sanitized or not e.card_url or e.card_url == "" then
-            local html = modeldb.fill_model_template(tpl, e._group_view or e)
+            local view = e._group_view or e
+            local html = (e.sub == "collections")
+                and collection.fill_collection_template(tpl, view)
+                or modeldb.fill_model_template(tpl, view)
             pending = pending + 1
             local rid = jn.t2i.generate_url_async(html, {
                 viewport_width = cfg_num("card_width", 900),
@@ -548,13 +660,45 @@ local function pump_llm_queue()
     if not job then return end
     local rid = jn.llm.chat_async(job.messages, { timeout = cfg_num("llm_timeout", 60) })
     if not rid or rid == 0 then
-        start_cards(job.batch)
+        job.batch.llm_pending = (job.batch.llm_pending or 1) - 1
+        if job.batch.llm_pending <= 0 then start_cards(job.batch) end
         pump_llm_queue()
         return
     end
     llm_busy = true
     llm_last_at = os.time()
-    llm_ctx[rid] = job.batch
+    llm_ctx[rid] = job
+end
+
+local function complete_llm_job(job)
+    llm_busy = false
+    local batch = job and job.batch
+    if batch then
+        batch.llm_pending = (batch.llm_pending or 1) - 1
+        if batch.llm_pending <= 0 then
+            start_cards(batch)
+        end
+    end
+    pump_llm_queue()
+end
+
+local function parse_variants_map(raw)
+    local out = {}
+    if type(raw) ~= "table" then return out end
+    if #raw > 0 then
+        for _, v in ipairs(raw) do
+            if type(v) == "table" and v.name and v.role then
+                out[tostring(v.name):lower()] = tostring(v.role)
+            end
+        end
+    else
+        for k, v in pairs(raw) do
+            if type(v) == "string" and v ~= "" then
+                out[tostring(k):lower()] = v
+            end
+        end
+    end
+    return out
 end
 
 local function start_llm(batch)
@@ -570,22 +714,92 @@ local function start_llm(batch)
         return
     end
     batch.llm_usable = usable
+    batch.pending_content = {}
     if not cfg_bool("enable_summary", true) or not jn.llm or not jn.llm.available() then
         start_cards(batch)
         return
     end
 
-    local parts = {}
-    for idx, e in ipairs(usable) do parts[#parts + 1] = model_input_for_llm(e, idx) end
     local ctx_note = batch.context_text and batch.context_text ~= ""
         and ("\n\n用户发送时附带补充说明：\n" .. batch.context_text) or ""
-    local messages = {
-        { role = "system", content = llm_system_prompt() },
-        { role = "user", content = table.concat(parts, "\n\n") .. ctx_note },
-    }
-    batch.llm_messages = messages
-    LLM_QUEUE[#LLM_QUEUE + 1] = { batch = batch, messages = messages }
+    local jobs, single_indices, single_parts = {}, {}, {}
+
+    for idx, e in ipairs(usable) do
+        if e.sub == "collections" then
+            local prompt_txt = collection.collection_input_for_llm(e, idx, cfg_num("model_readme_max_chars", 30000))
+            local msgs = {
+                { role = "system", content = collection.llm_system_prompt(cfg_num("summary_min_chars", 50), cfg_num("summary_max_chars", 400)) },
+                { role = "user", content = prompt_txt .. ctx_note },
+            }
+            jobs[#jobs + 1] = { batch = batch, is_collection = true, idx = idx, messages = msgs }
+        else
+            single_indices[#single_indices + 1] = idx
+            single_parts[#single_parts + 1] = model_input_for_llm(e, #single_indices)
+        end
+    end
+
+    if #single_indices > 0 then
+        local msgs = {
+            { role = "system", content = llm_system_prompt() },
+            { role = "user", content = table.concat(single_parts, "\n\n") .. ctx_note },
+        }
+        jobs[#jobs + 1] = { batch = batch, is_collection = false, indices = single_indices, messages = msgs }
+    end
+
+    batch.llm_pending = #jobs
+    for _, job in ipairs(jobs) do
+        LLM_QUEUE[#LLM_QUEUE + 1] = job
+    end
     pump_llm_queue()
+end
+
+local function enqueue_http(batch, url, ctx_tbl, hdrs, proxy)
+    local rid = jn.http.get_async(url, ctx_tbl, hdrs, proxy)
+    if rid and rid ~= 0 then
+        batch.pending = batch.pending + 1
+        return true
+    end
+    return false
+end
+
+local function enqueue_avatar_img(batch, idx, kind, img_url)
+    if not img_url or img_url == "" then return false end
+    return enqueue_http(batch, img_url,
+        { batch = batch, idx = idx, stage = "avatar_img", url = img_url },
+        platform_headers(kind), avatar_fetch_proxy(kind))
+end
+
+local function start_collection_reps(batch, idx, e)
+    local col = collection.cluster_collection(e.collection, cfg_num("max_collection_reps", 5))
+    e.meta = {
+        name = (col.title and col.title ~= "") and col.title or (e.owner .. "/" .. e.repo),
+        desc = col.desc,
+        downloads = col.total_downloads or 0,
+        likes = col.total_likes or 0,
+        avatar = col.avatar_url,
+    }
+    if e.meta.avatar and e.meta.avatar ~= "" and should_embed_avatar(e.kind) then
+        enqueue_avatar_img(batch, idx, e.kind, e.meta.avatar)
+    end
+    local host = platform_host(e.kind)
+    local proxy = platform_proxy(e.kind)
+    local hdrs = platform_headers(e.kind)
+    for r_idx, rep in ipairs(col.reps or {}) do
+        if e.kind == "hf" then
+            enqueue_http(batch, "https://" .. host .. "/api/models/" .. rep.id,
+                { batch = batch, idx = idx, stage = "rep_meta", rep_idx = r_idx }, hdrs, proxy)
+            enqueue_http(batch, "https://" .. host .. "/" .. rep.id .. "/raw/main/README.md",
+                { batch = batch, idx = idx, stage = "rep_readme", rep_idx = r_idx }, hdrs, proxy)
+            enqueue_http(batch, "https://" .. host .. "/" .. rep.id .. "/raw/main/config.json",
+                { batch = batch, idx = idx, stage = "rep_config", rep_idx = r_idx }, hdrs, proxy)
+        elseif common.is_ms_kind(e.kind) then
+            local slug = rep.owner .. "/" .. rep.repo
+            enqueue_http(batch, "https://" .. host .. "/api/v1/models/" .. slug,
+                { batch = batch, idx = idx, stage = "rep_meta", rep_idx = r_idx }, hdrs, proxy)
+            enqueue_http(batch, "https://" .. host .. "/models/" .. slug .. "/resolve/master/config.json",
+                { batch = batch, idx = idx, stage = "rep_config", rep_idx = r_idx }, hdrs, proxy)
+        end
+    end
 end
 
 local function check_batch(batch)
@@ -598,8 +812,9 @@ function on_http_response(req_id, ctx, result, err)
     local e = batch.entries[ctx.idx]
     local status = result and result.status or 0
     local body = result and result.body or ""
+    local stage = ctx.stage
 
-    if ctx.stage == "meta" then
+    if stage == "meta" then
         if err or status < 200 or status >= 300 then
             e.err = err or ("HTTP " .. tostring(status))
             jn.log.warn("[model-summary] 元数据获取失败 url=" .. (e.url or "") .. " err=" .. tostring(e.err))
@@ -607,36 +822,121 @@ function on_http_response(req_id, ctx, result, err)
             local d = jn.json.decode(body)
             if type(d) ~= "table" then
                 e.err = "响应格式异常"
-            elseif e.kind == "ms" and d.Success == false then
+            elseif common.is_ms_kind(e.kind) and d.Success == false then
                 e.err = d.Message or "ModelScope 接口错误"
             elseif e.kind == "hf" then
                 e.meta = extract_hf_meta(e, d)
-            elseif e.kind == "ms" then
+            elseif common.is_ms_kind(e.kind) then
                 e.meta = extract_ms_meta(e, d.Data or d)
+                if e.meta.avatar and e.meta.avatar ~= "" and should_embed_avatar(e.kind) then
+                    enqueue_avatar_img(batch, ctx.idx, e.kind, e.meta.avatar)
+                end
                 if e.meta.readme_content and e.meta.readme_content ~= "" then
                     e.readme = truncate(e.meta.readme_content, cfg_num("model_readme_max_chars", 30000))
                 elseif e.sub == "models" then
-                    local rm_url = "https://modelscope.cn/models/" .. e.owner .. "/" .. e.repo .. "/resolve/master/README.md"
-                    local rid = jn.http.get_async(rm_url, { batch = batch, idx = ctx.idx, stage = "readme" }, ms_headers(), nil)
-                    if rid and rid ~= 0 then
-                        batch.pending = batch.pending + 1
-                    end
+                    local host = platform_host(e.kind)
+                    local rm_url = "https://" .. host .. "/models/" .. e.owner .. "/" .. e.repo .. "/resolve/master/README.md"
+                    enqueue_http(batch, rm_url, { batch = batch, idx = ctx.idx, stage = "readme" }, platform_headers(e.kind), platform_proxy(e.kind))
                 end
             end
         end
-    elseif ctx.stage == "readme" then
+    elseif stage == "readme" then
         if not err and status >= 200 and status < 300 and body ~= "" then
             e.readme = truncate(body, cfg_num("model_readme_max_chars", 30000))
         end
-    elseif ctx.stage == "config" then
+    elseif stage == "config" then
         if not err and status >= 200 and status < 300 and body ~= "" then
-            local d = jn.json.decode(body)
-            local c = extract_config_ctx(d)
+            local c = extract_config_ctx(jn.json.decode(body))
             if c then
                 if e.meta then e.meta.ctx = c else e.pending_ctx = c end
             end
         end
-    elseif ctx.stage == "avatar_org" then
+    elseif stage == "col_meta" then
+        if err or status < 200 or status >= 300 then
+            e.err = err or ("HTTP " .. tostring(status))
+            jn.log.warn("[model-summary] HF 合集获取失败 url=" .. (e.url or "") .. " err=" .. tostring(e.err))
+        else
+            local col = collection.parse_hf_collection(jn.json.decode(body), e.owner)
+            if not col then
+                e.err = "HF 合集响应格式异常"
+            else
+                if col.avatar_url and col.avatar_url ~= "" then
+                    col.avatar_url = normalize_hf_avatar(col.avatar_url)
+                end
+                e.collection = col
+                start_collection_reps(batch, ctx.idx, e)
+            end
+        end
+    elseif stage == "col_page" then
+        if err or status < 200 or status >= 300 then
+            e.err = err or ("HTTP " .. tostring(status))
+            jn.log.warn("[model-summary] MS 合集页面获取失败 url=" .. (e.url or "") .. " err=" .. tostring(e.err))
+        else
+            local col = collection.parse_ms_detail_html(body)
+            if not col or not col.fid or col.fid == "" then
+                e.err = "合集详情解析失败"
+            else
+                e.collection = col
+                local host = platform_host(e.kind)
+                local items_url = "https://" .. host .. "/api/v1/collections?Fid=" .. tostring(col.fid) .. "&PageNumber=1&PageSize=50"
+                enqueue_http(batch, items_url, { batch = batch, idx = ctx.idx, stage = "col_items" }, platform_headers(e.kind), platform_proxy(e.kind))
+            end
+        end
+    elseif stage == "col_items" then
+        if err or status < 200 or status >= 300 then
+            e.err = err or ("HTTP " .. tostring(status))
+            jn.log.warn("[model-summary] MS 合集条目获取失败 url=" .. (e.url or "") .. " err=" .. tostring(e.err))
+        else
+            local d = jn.json.decode(body)
+            if type(d) ~= "table" or d.Success == false then
+                e.err = (type(d) == "table" and d.Message) or "合集条目响应异常"
+            else
+                local items = collection.parse_ms_elements(d.Data or d, e.owner)
+                if #items == 0 then
+                    e.err = "合集为空或无权访问"
+                else
+                    e.collection.items = items
+                    start_collection_reps(batch, ctx.idx, e)
+                end
+            end
+        end
+    elseif stage == "rep_meta" then
+        local rep = e.collection and e.collection.reps and ctx.rep_idx and e.collection.reps[ctx.rep_idx]
+        if rep and not err and status >= 200 and status < 300 then
+            local d = jn.json.decode(body)
+            if type(d) == "table" then
+                if e.kind == "hf" then
+                    rep.meta = extract_hf_meta({ owner = rep.owner, repo = rep.repo, sub = "models" }, d)
+                elseif common.is_ms_kind(e.kind) and d.Success ~= false then
+                    rep.meta = extract_ms_meta({ owner = rep.owner, repo = rep.repo, sub = "models" }, d.Data or d)
+                    if rep.meta.readme_content and rep.meta.readme_content ~= "" then
+                        rep.readme = truncate(rep.meta.readme_content, cfg_num("model_readme_max_chars", 30000))
+                    else
+                        local host = platform_host(e.kind)
+                        local rm_url = "https://" .. host .. "/models/" .. rep.owner .. "/" .. rep.repo .. "/resolve/master/README.md"
+                        enqueue_http(batch, rm_url, { batch = batch, idx = ctx.idx, stage = "rep_readme", rep_idx = ctx.rep_idx }, platform_headers(e.kind), platform_proxy(e.kind))
+                    end
+                end
+                if rep.meta and rep.pending_ctx and not rep.meta.ctx then
+                    rep.meta.ctx = rep.pending_ctx
+                end
+            end
+        end
+    elseif stage == "rep_readme" then
+        local rep = e.collection and e.collection.reps and ctx.rep_idx and e.collection.reps[ctx.rep_idx]
+        if rep and not err and status >= 200 and status < 300 and body ~= "" then
+            rep.readme = truncate(body, cfg_num("model_readme_max_chars", 30000))
+        end
+    elseif stage == "rep_config" then
+        local rep = e.collection and e.collection.reps and ctx.rep_idx and e.collection.reps[ctx.rep_idx]
+        if rep and not err and status >= 200 and status < 300 and body ~= "" then
+            local c = extract_config_ctx(jn.json.decode(body))
+            if c then
+                rep.ctx = c
+                if rep.meta then rep.meta.ctx = c else rep.pending_ctx = c end
+            end
+        end
+    elseif stage == "avatar_org" then
         local got = ""
         if not err and status >= 200 and status < 300 and body ~= "" then
             local d = jn.json.decode(body)
@@ -645,32 +945,19 @@ function on_http_response(req_id, ctx, result, err)
             end
         end
         if got ~= "" then
-            local p = cfg_string("proxy", "")
-            local rid = jn.http.get_async(got, { batch = batch, idx = ctx.idx, stage = "avatar_img", url = got }, hf_headers(), (p ~= "") and p or nil)
-            if rid and rid ~= 0 then
-                batch.pending = batch.pending + 1
-            end
+            enqueue_avatar_img(batch, ctx.idx, "hf", got)
         else
-            -- 组织接口未命中时，回退请求 HF 个人用户 overview 接口
             local u_url = "https://" .. hf_host() .. "/api/users/" .. e.owner .. "/overview"
-            local rid = jn.http.get_async(u_url, { batch = batch, idx = ctx.idx, stage = "avatar_user" }, hf_headers(), hf_proxy())
-            if rid and rid ~= 0 then
-                batch.pending = batch.pending + 1
-            end
+            enqueue_http(batch, u_url, { batch = batch, idx = ctx.idx, stage = "avatar_user" }, hf_headers(), hf_proxy())
         end
-    elseif ctx.stage == "avatar_user" then
+    elseif stage == "avatar_user" then
         if not err and status >= 200 and status < 300 and body ~= "" then
             local d = jn.json.decode(body)
             if type(d) == "table" and type(d.avatarUrl) == "string" and d.avatarUrl ~= "" then
-                local got = normalize_hf_avatar(d.avatarUrl)
-                local p = cfg_string("proxy", "")
-                local rid = jn.http.get_async(got, { batch = batch, idx = ctx.idx, stage = "avatar_img", url = got }, hf_headers(), (p ~= "") and p or nil)
-                if rid and rid ~= 0 then
-                    batch.pending = batch.pending + 1
-                end
+                enqueue_avatar_img(batch, ctx.idx, "hf", normalize_hf_avatar(d.avatarUrl))
             end
         end
-    elseif ctx.stage == "avatar_img" then
+    elseif stage == "avatar_img" then
         if not err and status >= 200 and status < 300 and body ~= "" then
             local uri = avatar_data_uri(body, ctx.url)
             if uri then
@@ -696,74 +983,85 @@ function on_timer_response(req_id, ctx, result, err)
         llm_busy = false
         pump_llm_queue()
     elseif ctx.action == "llm_retry" then
-        local batch = ctx.batch
-        if not batch or not batch.llm_messages then
+        local job = ctx.job
+        if not job or not job.messages then
             llm_busy = false
             pump_llm_queue()
             return
         end
-        local rid = jn.llm.chat_async(batch.llm_messages, { timeout = cfg_num("llm_timeout", 60) })
+        local rid = jn.llm.chat_async(job.messages, { timeout = cfg_num("llm_timeout", 60) })
         if not rid or rid == 0 then
-            llm_busy = false
-            start_cards(batch)
-            pump_llm_queue()
+            complete_llm_job(job)
             return
         end
         llm_last_at = os.time()
-        llm_ctx[rid] = batch
+        llm_ctx[rid] = job
     end
 end
 
 function on_chat_response(req_id, content, err)
-    local batch = llm_ctx[req_id]
-    if not batch then return end
+    local job = llm_ctx[req_id]
+    if not job then return end
     llm_ctx[req_id] = nil
+    local batch = job.batch
 
     if err and err ~= "" then
-        local tries = (batch.llm_retries or 0) + 1
+        local tries = (job.retries or 0) + 1
         local max_r = math.max(0, cfg_num("llm_max_retries", 3))
-        if tries <= max_r and batch.llm_messages and jn.timer and jn.timer.after then
-            batch.llm_retries = tries
+        if tries <= max_r and job.messages and jn.timer and jn.timer.after then
+            job.retries = tries
             local backoff = 3 * (2 ^ (tries - 1))
             jn.log.warn(string.format("[model-summary] LLM 失败，%ds 后退避重试(%d/%d): %s", backoff, tries, max_r, tostring(err)))
-            jn.timer.after(backoff, { action = "llm_retry", batch = batch })
+            jn.timer.after(backoff, { action = "llm_retry", job = job })
             return
         end
         jn.log.warn("[model-summary] LLM 总结失败（降级无水印、不写缓存）: " .. tostring(err))
-        llm_busy = false
-        start_cards(batch)
-        pump_llm_queue()
+        complete_llm_job(job)
         return
     end
 
     local cleaned = (content or ""):gsub("```[%w]*\n?", ""):gsub("```", "")
     local parsed = jn.json.decode(cleaned)
-    local results = (type(parsed) == "table" and type(parsed.models) == "table") and parsed.models or {}
     local usable = batch.llm_usable or {}
-    local pending_ct = {}
+    batch.pending_content = batch.pending_content or {}
 
-    for _, r in ipairs(results) do
-        if type(r) == "table" and r.index then
-            local idx = tonumber(r.index)
-            local e = idx and usable[idx]
-            if e then
-                local ct = {
-                    type = r.type and tostring(r.type) or "",
-                    title = r.title and tostring(r.title) or "",
-                    desc_cn = r.desc_cn and tostring(r.desc_cn) or "",
-                    summary = r.summary and tostring(r.summary) or "",
-                    meta = e.meta,
-                }
-                e.llm = ct
-                pending_ct[idx] = ct
+    if job.is_collection then
+        local e = usable[job.idx]
+        if e and type(parsed) == "table" then
+            local ct = {
+                type = parsed.type and tostring(parsed.type) or "",
+                title = parsed.title and tostring(parsed.title) or "",
+                desc_cn = parsed.desc_cn and tostring(parsed.desc_cn) or "",
+                summary = parsed.summary and tostring(parsed.summary) or "",
+                variants = parse_variants_map(parsed.variants),
+                meta = e.meta,
+            }
+            e.llm = ct
+            batch.pending_content[job.idx] = ct
+        end
+    else
+        local results = (type(parsed) == "table" and type(parsed.models) == "table") and parsed.models or {}
+        for _, r in ipairs(results) do
+            if type(r) == "table" and r.index then
+                local pos = tonumber(r.index)
+                local real_idx = pos and job.indices and job.indices[pos]
+                local e = real_idx and usable[real_idx]
+                if e then
+                    local ct = {
+                        type = r.type and tostring(r.type) or "",
+                        title = r.title and tostring(r.title) or "",
+                        desc_cn = r.desc_cn and tostring(r.desc_cn) or "",
+                        summary = r.summary and tostring(r.summary) or "",
+                        meta = e.meta,
+                    }
+                    e.llm = ct
+                    batch.pending_content[real_idx] = ct
+                end
             end
         end
     end
 
-    llm_busy = false
-    batch.pending_content = pending_ct
-    start_cards(batch)
-    pump_llm_queue()
+    complete_llm_job(job)
 end
 
 -- --------------------------------------------------------------------
@@ -788,6 +1086,7 @@ local function build_batch(all)
             e.llm = cached
             e.meta = cached.meta
             e.card_url = cached.card_url
+            if cached.collection then e.collection = cached.collection end
             e.done = true
             cached_usable[#cached_usable + 1] = e
         else
@@ -844,10 +1143,16 @@ function on_message(event)
     local to_submit = {}
     for _, idx in ipairs(uncached) do
         local e = entries[idx]
-        if e.kind == "hf" then
-            local host = hf_host()
-            local proxy = hf_proxy()
-            local hdrs = hf_headers()
+        local host = platform_host(e.kind)
+        local proxy = platform_proxy(e.kind)
+        local hdrs = platform_headers(e.kind)
+        if e.sub == "collections" then
+            if e.kind == "hf" then
+                to_submit[#to_submit + 1] = { idx = idx, stage = "col_meta", url = "https://" .. host .. "/api/collections/" .. e.owner .. "/" .. e.repo, hdrs = hdrs, proxy = proxy }
+            elseif common.is_ms_kind(e.kind) then
+                to_submit[#to_submit + 1] = { idx = idx, stage = "col_page", url = "https://" .. host .. "/collections/" .. e.owner .. "/" .. e.repo, hdrs = hdrs, proxy = proxy }
+            end
+        elseif e.kind == "hf" then
             local slug = e.owner .. "/" .. e.repo
             local prefix = (e.sub == "datasets") and "datasets/" or (e.sub == "spaces" and "spaces/" or "")
             local api_path = (e.sub == "models") and ("/api/models/" .. slug) or ("/api/" .. e.sub .. "/" .. slug)
@@ -857,10 +1162,10 @@ function on_message(event)
                 to_submit[#to_submit + 1] = { idx = idx, stage = "config", url = "https://" .. host .. "/" .. slug .. "/raw/main/config.json", hdrs = hdrs, proxy = proxy }
             end
             to_submit[#to_submit + 1] = { idx = idx, stage = "avatar_org", url = "https://" .. host .. "/api/organizations/" .. e.owner .. "/overview", hdrs = hdrs, proxy = proxy }
-        elseif e.kind == "ms" then
-            to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://modelscope.cn/api/v1/" .. e.sub .. "/" .. e.owner .. "/" .. e.repo, hdrs = ms_headers(), proxy = nil }
+        elseif common.is_ms_kind(e.kind) then
+            to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://" .. host .. "/api/v1/" .. e.sub .. "/" .. e.owner .. "/" .. e.repo, hdrs = hdrs, proxy = proxy }
             if e.sub == "models" then
-                to_submit[#to_submit + 1] = { idx = idx, stage = "config", url = "https://modelscope.cn/models/" .. e.owner .. "/" .. e.repo .. "/resolve/master/config.json", hdrs = ms_headers(), proxy = nil }
+                to_submit[#to_submit + 1] = { idx = idx, stage = "config", url = "https://" .. host .. "/models/" .. e.owner .. "/" .. e.repo .. "/resolve/master/config.json", hdrs = hdrs, proxy = proxy }
             end
         end
     end
@@ -876,4 +1181,4 @@ function on_message(event)
     return true, false
 end
 
-jn.log.info("[model-summary] AI 模型/数据集总结插件已加载 (v1.0)")
+jn.log.info("[model-summary] AI 模型/数据集总结插件已加载 (v1.1)")

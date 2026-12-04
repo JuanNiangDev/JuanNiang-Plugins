@@ -6,14 +6,32 @@ configs:
   - key: enable_huggingface
     type: bool
     label: 启用 Hugging Face
-    description: 识别 huggingface.co 与 hf-mirror.com 的模型、数据集、Space 链接
+    description: 识别 huggingface.co 与 hf-mirror.com 的模型、数据集、Space 及 Collections 合集链接
     default: true
 
   - key: enable_modelscope
     type: bool
     label: 启用 ModelScope（魔搭）
-    description: 识别 modelscope.cn 的模型、数据集、创空间链接
+    description: 识别 modelscope.cn 与 modelscope.ai（国际版）的模型、数据集、创空间及 Collections 合集链接
     default: true
+
+  - key: enable_collections
+    type: bool
+    label: 启用模型合集（Collections）总结
+    description: 识别 /collections/ 系列合集页面，对变体/量化模型自动聚簇去重，并生成系列总览卡片
+    default: true
+
+  - key: max_collection_reps
+    type: string
+    label: 合集最多抓取代表模型数
+    description: 单个合集按尺寸/架构聚簇后，最多拉取多少个主代表模型的完整 config 与 README（其余只归并变体标签）
+    default: "5"
+
+  - key: ms_ai_proxy
+    type: bool
+    label: ModelScope 国际版走代理
+    description: 开启后 modelscope.ai 请求也使用下方 proxy；关闭则直连
+    default: false
 
   - key: hf_mirror
     type: bool

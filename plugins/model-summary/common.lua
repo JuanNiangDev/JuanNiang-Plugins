@@ -28,9 +28,23 @@ return function(jn)
         return (tostring(s):gsub("^%s+", ""):gsub("%s+$", ""))
     end
 
+    function M.is_ms_kind(kind)
+        return kind == "ms" or kind == "ms_ai"
+    end
+
+    function M.ms_host(kind)
+        return (kind == "ms_ai") and "modelscope.ai" or "modelscope.cn"
+    end
+
+    function M.platform_label(kind)
+        if kind == "ms_ai" then return "ModelScope Global" end
+        if kind == "ms" then return "ModelScope" end
+        return "Hugging Face"
+    end
+
     function M.is_model_entry(e)
-        return e ~= nil and (e.kind == "hf" or e.kind == "ms")
-            and e.sub ~= "datasets" and e.sub ~= "spaces"
+        return e ~= nil and (e.kind == "hf" or M.is_ms_kind(e.kind))
+            and e.sub ~= "datasets" and e.sub ~= "spaces" and e.sub ~= "studios" and e.sub ~= "collections"
     end
 
     function M.truncate(str, e)
