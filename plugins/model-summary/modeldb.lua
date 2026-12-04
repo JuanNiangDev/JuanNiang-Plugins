@@ -258,17 +258,28 @@ return function(jn)
         return false
     end
 
-    -- HF 使用简洁无 emoji 扁平矢量 HF 徽标；ModelScope / Global 使用官方 SVG
+    local icon_cache = {}
+    local function load_platform_svg(name, fallback)
+        if icon_cache[name] ~= nil then return icon_cache[name] end
+        local raw = jn.file and jn.file.read and jn.file.read("assets/" .. name)
+        local svg = (type(raw) == "string" and raw:find("<svg", 1, true)) and raw:gsub("^%s+", ""):gsub("%s+$", "") or fallback
+        icon_cache[name] = svg
+        return svg
+    end
+
+    -- HF 与 ModelScope / Global 均从本地 assets/*.svg 加载官方彩色矢量图标
     local function platform_badge_html(e)
         if e.kind == "ms" or e.kind == "ms_ai" then
             local lbl = (e.kind == "ms_ai") and "ModelScope Global" or "ModelScope"
+            local svg = load_platform_svg("ms.svg",
+                '<svg viewBox="0 0 24 24" fill="#624AFF"><path d="M2.667 5.333V8H0v5.333h2.667v-2.666H.5V8.5h2.166v2.166h2.666V8H8V5.333Zm0 8v5.334H8V16H5.333v-2.667Zm13.333-8V8h2.667v2.667h2.666V8.5H23.5v2.166h-2.166v2.666H24V8h-2.667V5.333Zm5.333 8h-2.666V16H16v2.667h5.333zM8 10.667v2.666h2.667v-2.666zm2.667 2.666V16h2.666v-2.667zm2.666 0H16v-2.666h-2.667z"/></svg>')
             return '<span class="official-badge" style="background:#f8fafc;border-color:#dce3ec;color:#1e293b;">'
-                .. '<svg viewBox="0 0 24 24" fill="#624AFF"><path d="M2.667 5.333V8H0v5.333h2.667v-2.666H.5V8.5h2.166v2.166h2.666V8H8V5.333Zm0 8v5.334H8V16H5.333v-2.667Zm13.333-8V8h2.667v2.667h2.666V8.5H23.5v2.166h-2.166v2.666H24V8h-2.667V5.333Zm5.333 8h-2.666V16H16v2.667h5.333zM8 10.667v2.666h2.667v-2.666zm2.667 2.666V16h2.666v-2.667zm2.666 0H16v-2.666h-2.667z"/></svg>'
-                .. '<span>' .. lbl .. '</span></span>'
+                .. svg .. '<span>' .. lbl .. '</span></span>'
         end
-        return '<span class="official-badge" style="background:#fffbeb;border-color:#f59e0b;color:#78350f;">'
-            .. '<svg viewBox="0 0 24 24"><rect x="1.5" y="2.5" width="21" height="19" rx="5.5" fill="#D97706"/><path fill="#ffffff" d="M5.6 7.5h2v3.6h2.7V7.5h2v9h-2v-3.5H7.6v3.5h-2v-9zm8.8 0h5v1.8h-3v1.8h2.5v1.8h-2.5v3.6h-2v-9z"/></svg>'
-            .. '<span>Hugging Face</span></span>'
+        local svg = load_platform_svg("hf.svg",
+            '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10" fill="#FFD21E" stroke="#FF9D0B" stroke-width="2"/></svg>')
+        return '<span class="official-badge" style="background:#fffbeb;border-color:#fde68a;color:#92400e;">'
+            .. svg .. '<span>Hugging Face</span></span>'
     end
 
     local function avatar_block_html(e, m)
