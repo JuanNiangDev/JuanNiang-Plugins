@@ -112,7 +112,7 @@ local function parse_urls(raw)
         local clean = full_url:gsub("[,%.;:!?]+$", "")
         local _, host, tail = clean:match("^(https?)://([^/]+)(.*)$")
         if host and tail and tail ~= "" and tail ~= "/" then
-            local hlow = host:lower()
+            local hlow = host:lower():gsub("^www%.", "")
             local path_no_q = (tail:match("^([^?#]*)") or ""):gsub("/+$", "")
             local parts = split_slash(path_no_q)
 
@@ -180,10 +180,10 @@ local function hf_host()
     return cfg_bool("hf_mirror", true) and "hf-mirror.com" or "huggingface.co"
 end
 
-local function hf_opts()
+local function hf_proxy()
     if cfg_bool("hf_mirror", true) then return nil end
     local p = cfg_string("proxy", "")
-    return (p ~= "") and { proxy = p } or nil
+    return (p ~= "") and p or nil
 end
 
 local function hf_headers()
@@ -598,7 +598,7 @@ function on_http_response(req_id, ctx, result, err)
         else
             -- 组织接口未命中时，回退请求 HF 个人用户 overview 接口
             local u_url = "https://" .. hf_host() .. "/api/users/" .. e.owner .. "/overview"
-            local rid = jn.http.get_async(u_url, { batch = batch, idx = ctx.idx, stage = "avatar_user" }, hf_headers(), hf_opts())
+            local rid = jn.http.get_async(u_url, { batch = batch, idx = ctx.idx, stage = "avatar_user" }, hf_headers(), hf_proxy())
             if rid and rid ~= 0 then
                 batch.pending = batch.pending + 1
             end
@@ -777,22 +777,22 @@ function on_message(event)
         local e = entries[idx]
         if e.kind == "hf" then
             local host = hf_host()
-            local opts = hf_opts()
+            local proxy = hf_proxy()
             local hdrs = hf_headers()
             local slug = e.owner .. "/" .. e.repo
             local prefix = (e.sub == "datasets") and "datasets/" or (e.sub == "spaces" and "spaces/" or "")
             local api_path = (e.sub == "models") and ("/api/models/" .. slug) or ("/api/" .. e.sub .. "/" .. slug)
-            to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://" .. host .. api_path, hdrs = hdrs, opts = opts }
-            to_submit[#to_submit + 1] = { idx = idx, stage = "readme", url = "https://" .. host .. "/" .. prefix .. slug .. "/raw/main/README.md", hdrs = hdrs, opts = opts }
-            to_submit[#to_submit + 1] = { idx = idx, stage = "avatar_org", url = "https://" .. host .. "/api/organizations/" .. e.owner .. "/overview", hdrs = hdrs, opts = opts }
+            to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://" .. host .. api_path, hdrs = hdrs, proxy = proxy }
+            to_submit[#to_submit + 1] = { idx = idx, stage = "readme", url = "https://" .. host .. "/" .. prefix .. slug .. "/raw/main/README.md", hdrs = hdrs, proxy = proxy }
+            to_submit[#to_submit + 1] = { idx = idx, stage = "avatar_org", url = "https://" .. host .. "/api/organizations/" .. e.owner .. "/overview", hdrs = hdrs, proxy = proxy }
         elseif e.kind == "ms" then
-            to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://modelscope.cn/api/v1/" .. e.sub .. "/" .. e.owner .. "/" .. e.repo, hdrs = ms_headers(), opts = nil }
+            to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://modelscope.cn/api/v1/" .. e.sub .. "/" .. e.owner .. "/" .. e.repo, hdrs = ms_headers(), proxy = nil }
         end
     end
 
     batch.pending = #to_submit
     for _, r in ipairs(to_submit) do
-        local rid = jn.http.get_async(r.url, { batch = batch, idx = r.idx, stage = r.stage }, r.hdrs, r.opts)
+        local rid = jn.http.get_async(r.url, { batch = batch, idx = r.idx, stage = r.stage }, r.hdrs, r.proxy)
         if not rid or rid == 0 then
             batch.pending = batch.pending - 1
         end

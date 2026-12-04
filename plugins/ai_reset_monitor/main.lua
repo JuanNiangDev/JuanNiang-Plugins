@@ -434,6 +434,17 @@ local function finish_batch_if_ready(batch)
     state.batches[batch.id] = nil
     state.running = false
 
+    for _, f in ipairs(batch.deferred_fx_failures or {}) do
+        local hkey = f.handle and f.handle:lower() or ""
+        if hkey ~= "" and batch.xapi_ok_handles and batch.xapi_ok_handles[hkey] then
+            jn.log.info(string.format("[%s] fxtwitter 备用源失败（已由 X Cookie 直连覆盖）: %s",
+                common.PLUGIN_NAME, tostring(f.emsg)))
+        else
+            batch.errors[#batch.errors + 1] = f.emsg
+            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 抓取失败: " .. tostring(f.emsg))
+        end
+    end
+
     if batch.is_manual then
         local gid = batch.manual_target_gid
         if gid and gid > 0 then
@@ -1065,6 +1076,8 @@ start_poll = function(is_manual, scope, trigger_reason)
         seen_slots = {},
         seen_incidents = {},
         curated_fallbacks = {},
+        xapi_ok_handles = {},
+        deferred_fx_failures = {},
         baseline_marks = {},
         suppressed_marks = {},
         seed_marks = {},
@@ -1231,6 +1244,9 @@ function on_http_response(req_id, ctx, result, err)
         local src = ctx.src
         if ok_resp then
             batch.ok_sources = batch.ok_sources + 1
+            if src.kind == "x_gql_tweets" and src.handle and src.handle ~= "" then
+                batch.xapi_ok_handles[src.handle:lower()] = true
+            end
             local ok_proc, perr = pcall(process_source_candidates, batch, src, body)
             if not ok_proc then
                 jn.log.warn(string.format("[%s] 解析源 %s 异常: %s",
@@ -1244,6 +1260,20 @@ function on_http_response(req_id, ctx, result, err)
                     batch.x_cookie_status = "已失效 (HTTP " .. status .. ")"
                     jn.log.warn("[" .. common.PLUGIN_NAME .. "] X Cookie 已失效或被拒(HTTP " .. status .. ")，请及时更新")
                 end
+            elseif src.kind == "fx_rss" and not ctx.fx_retried then
+                batch.pending_http = batch.pending_http + 1
+                local rid = jn.http.get_async(src.url, {
+                    proxy = src.proxy or "",
+                    headers = {
+                        ["User-Agent"] = common.UA,
+                        ["Accept"] = "application/rss+xml, application/atom+xml, application/xml, application/json, text/html;q=0.9, */*;q=0.8",
+                    },
+                    ctx = { batch_id = batch.id, stage = "feed", src = src, fb_idx = ctx.fb_idx or 0, fx_retried = true },
+                })
+                if rid and rid ~= 0 then
+                    return
+                end
+                batch.pending_http = math.max(0, batch.pending_http - 1)
             end
             local fb_idx = (ctx.fb_idx or 0) + 1
             if src.fallback_urls and src.fallback_urls[fb_idx] then
@@ -1268,8 +1298,15 @@ function on_http_response(req_id, ctx, result, err)
             else
                 batch.fail_sources = batch.fail_sources + 1
                 local emsg = string.format("%s(%s)", src.name, tostring(err or ("HTTP " .. status)))
-                batch.errors[#batch.errors + 1] = emsg
-                jn.log.warn("[" .. common.PLUGIN_NAME .. "] 抓取失败: " .. emsg)
+                if src.kind == "fx_rss" then
+                    batch.deferred_fx_failures[#batch.deferred_fx_failures + 1] = {
+                        handle = src.handle,
+                        emsg = emsg,
+                    }
+                else
+                    batch.errors[#batch.errors + 1] = emsg
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 抓取失败: " .. emsg)
+                end
             end
         end
     elseif ctx.stage == "verify_x" then
