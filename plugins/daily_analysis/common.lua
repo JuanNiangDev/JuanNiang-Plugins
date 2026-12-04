@@ -233,9 +233,12 @@ return function(jn)
                  :gsub("\226\128\141", ""):gsub("\239\187\191", ""))
     end
 
-    local function strip_reply_prefixes(txt)
-        -- 逐层剥离「【回复 某人：「...」】」引用头，正确处理多层嵌套回复
-        while true do
+    function M.strip_reply_prefixes(txt)
+        txt = tostring(txt or "")
+        -- 1. 逐层剥离「【回复 某人：「...」】」引用头（兼容嵌套、截断导致的括号不配平与半截引用头）
+        local guard = 0
+        while guard < 32 do
+            guard = guard + 1
             local i, j = txt:find("【回复", 1, true)
             if not i then break end
             local depth, k, close_end = 1, j + 1, nil
@@ -255,20 +258,54 @@ return function(jn)
                     end
                 end
             end
-            if not close_end then break end
-            txt = txt:sub(1, i - 1) .. txt:sub(close_end + 1)
+            -- 若内部因截断带有未闭合的「【」（如【分享卡片），回退匹配最近的「」】」结尾
+            if not close_end then
+                local q_start = txt:find("：「", j + 1, true)
+                if q_start then
+                    local _, q_end = txt:find("」】", q_start + #"：「", true)
+                    if q_end then
+                        close_end = q_end
+                    end
+                end
+            end
+            if close_end then
+                txt = txt:sub(1, i - 1) .. txt:sub(close_end + 1)
+            else
+                -- 无闭合括号的残缺引用头（如被 LLM 或早期截断丢掉「」】」），仅剥掉「【回复 某人：「」前缀
+                local sub = txt:sub(i)
+                local hdr_end = select(2, sub:find("^【回复%s*[^「\n]-：「[ \t]*"))
+                    or select(2, sub:find("^【回复%s*[^：\n]-：[ \t]*"))
+                    or select(2, sub:find("^【回复%s*[^:\n]-:[ \t]*"))
+                if hdr_end and hdr_end > 0 then
+                    txt = txt:sub(1, i - 1) .. txt:sub(i + hdr_end)
+                else
+                    break
+                end
+            end
         end
+        -- 2. 兜底剥离方括号 / 裸文本变体（如 [回复 某人：...] 或行首 回复 某人：「...」）
+        txt = txt:gsub("%[回复%s*[^%]\n]-%]", "")
+        txt = txt:gsub("^回复%s+[^「\n]-：「[^」\n]*」%s*", "")
+        txt = txt:gsub("\n回复%s+[^「\n]-：「[^」\n]*」%s*", "\n")
         return txt
     end
 
     function M.clean_quote_text(s)
         s = M.strip_wm(tostring(s or ""))
-        s = strip_reply_prefixes(s)
+        s = M.strip_reply_prefixes(s)
         s = s:gsub("%[CQ:[^%]]*%]", "")
+        s = s:gsub("%[CQ:[^%]]*$", "")
+        s = s:gsub("%[图#%d+[^%]]*%]", "")
+        s = s:gsub("%[图#%d+[^%]]*$", "")
+        s = s:gsub("%[转发#%d+[^%]]*%]", "")
+        s = s:gsub("%[转发#%d+[^%]]*$", "")
         s = s:gsub("%[图片[^%]]*%]", "")
-        s = s:gsub("%[图#%d+：[^%]]*%]", "")
+        s = s:gsub("【图片：[^】]*】", "")
+        s = s:gsub("【图片】", "")
+        s = s:gsub("【合并转发[^】]*】", "")
+        s = M.strip_reply_prefixes(s)
         s = s:gsub("\r", "")
-        s = s:gsub("^%s+", ""):gsub("%s+$", "")
+        s = s:gsub("^[ \t\n]+", ""):gsub("[ \t\n]+$", "")
         s = s:gsub("\n[ \t]*\n[ \t]*\n+", "\n\n")
         return s
     end

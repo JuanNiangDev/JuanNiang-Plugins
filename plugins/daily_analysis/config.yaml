@@ -158,13 +158,13 @@ configs:
     default:
       - "overview|📊 群聊概况|1"
       - "top|🔥 发言主力军|1"
-      - "topics|🔥 今日核心话题|-1"
-      - "quotes|📖 群圣经 / 高光发言|-1"
-      - "titles|👑 群友特色头衔 / 画像|6"
+      - "topics|🔥 今日核心话题|8"
+      - "quotes|📖 群圣经 / 高光发言|6"
+      - "titles|👑 群友特色头衔 / 画像|5"
       - "critique|🎭 聊天质量分析与人设点评|4"
-      - "projects|🧪 开源项目列表|20"
-      - "ai_monitor|🤖 今日 AI 重置与官方状态监控|20"
-      - "news|📰 今日新闻|70"
+      - "projects|🧪 开源项目列表|15"
+      - "ai_monitor|🤖 今日 AI 重置与官方状态监控|15"
+      - "news|📰 今日新闻|50"
       - "stats|📈 本次分析统计|1"
 
   - key: news_feeds
