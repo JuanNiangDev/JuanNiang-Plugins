@@ -156,7 +156,7 @@ end
 -- 缓存读写
 -- --------------------------------------------------------------------
 local function model_cache_key(e)
-    return "model_intro:v2:" .. e.key
+    return "model_intro:v3:" .. e.key
 end
 
 local function model_cache_get(e)
@@ -205,6 +205,43 @@ local function normalize_hf_avatar(url)
     if u == "" then return "" end
     if u:sub(1, 1) == "/" then return "https://" .. hf_host() .. u end
     return u
+end
+
+local function guess_img_mime(bytes, url)
+    if bytes:sub(1, 4) == "\137PNG" then return "image/png" end
+    if bytes:sub(1, 4) == "GIF8" then return "image/gif" end
+    if bytes:sub(1, 4) == "RIFF" and bytes:sub(9, 12) == "WEBP" then return "image/webp" end
+    if bytes:sub(1, 32):lower():find("<svg", 1, true) then return "image/svg+xml" end
+    local u = tostring(url or ""):lower()
+    if u:find("%.png") then return "image/png" end
+    if u:find("%.webp") then return "image/webp" end
+    if u:find("%.svg") then return "image/svg+xml" end
+    return "image/jpeg"
+end
+
+local function avatar_data_uri(bytes, url)
+    if type(bytes) ~= "string" or #bytes == 0 or #bytes > 262144 then return nil end
+    local b64 = common.b64_encode(bytes)
+    if not b64 or b64 == "" then return nil end
+    return "data:" .. guess_img_mime(bytes, url) .. ";base64," .. b64
+end
+
+local function extract_config_ctx(d)
+    if type(d) ~= "table" then return nil end
+    local candidates = {
+        d.max_position_embeddings,
+        type(d.text_config) == "table" and d.text_config.max_position_embeddings or nil,
+        type(d.llm_config) == "table" and d.llm_config.max_position_embeddings or nil,
+        type(d.language_config) == "table" and d.language_config.max_position_embeddings or nil,
+        d.seq_length,
+        d.max_seq_len,
+        d.n_positions,
+    }
+    for i = 1, 7 do
+        local n = tonumber(candidates[i])
+        if n and n >= 128 then return n end
+    end
+    return nil
 end
 
 local function extract_hf_meta(e, d)
@@ -578,12 +615,26 @@ function on_http_response(req_id, ctx, result, err)
                 e.meta = extract_ms_meta(e, d.Data or d)
                 if e.meta.readme_content and e.meta.readme_content ~= "" then
                     e.readme = truncate(e.meta.readme_content, cfg_num("model_readme_max_chars", 30000))
+                elseif e.sub == "models" then
+                    local rm_url = "https://modelscope.cn/models/" .. e.owner .. "/" .. e.repo .. "/resolve/master/README.md"
+                    local rid = jn.http.get_async(rm_url, { batch = batch, idx = ctx.idx, stage = "readme" }, ms_headers(), nil)
+                    if rid and rid ~= 0 then
+                        batch.pending = batch.pending + 1
+                    end
                 end
             end
         end
     elseif ctx.stage == "readme" then
         if not err and status >= 200 and status < 300 and body ~= "" then
             e.readme = truncate(body, cfg_num("model_readme_max_chars", 30000))
+        end
+    elseif ctx.stage == "config" then
+        if not err and status >= 200 and status < 300 and body ~= "" then
+            local d = jn.json.decode(body)
+            local c = extract_config_ctx(d)
+            if c then
+                if e.meta then e.meta.ctx = c else e.pending_ctx = c end
+            end
         end
     elseif ctx.stage == "avatar_org" then
         local got = ""
@@ -594,7 +645,11 @@ function on_http_response(req_id, ctx, result, err)
             end
         end
         if got ~= "" then
-            if e.meta then e.meta.avatar_src = got else e.pending_avatar = got end
+            local p = cfg_string("proxy", "")
+            local rid = jn.http.get_async(got, { batch = batch, idx = ctx.idx, stage = "avatar_img", url = got }, hf_headers(), (p ~= "") and p or nil)
+            if rid and rid ~= 0 then
+                batch.pending = batch.pending + 1
+            end
         else
             -- 组织接口未命中时，回退请求 HF 个人用户 overview 接口
             local u_url = "https://" .. hf_host() .. "/api/users/" .. e.owner .. "/overview"
@@ -608,13 +663,27 @@ function on_http_response(req_id, ctx, result, err)
             local d = jn.json.decode(body)
             if type(d) == "table" and type(d.avatarUrl) == "string" and d.avatarUrl ~= "" then
                 local got = normalize_hf_avatar(d.avatarUrl)
-                if e.meta then e.meta.avatar_src = got else e.pending_avatar = got end
+                local p = cfg_string("proxy", "")
+                local rid = jn.http.get_async(got, { batch = batch, idx = ctx.idx, stage = "avatar_img", url = got }, hf_headers(), (p ~= "") and p or nil)
+                if rid and rid ~= 0 then
+                    batch.pending = batch.pending + 1
+                end
+            end
+        end
+    elseif ctx.stage == "avatar_img" then
+        if not err and status >= 200 and status < 300 and body ~= "" then
+            local uri = avatar_data_uri(body, ctx.url)
+            if uri then
+                if e.meta then e.meta.avatar_src = uri else e.pending_avatar = uri end
             end
         end
     end
 
     if e.meta and e.pending_avatar and (not e.meta.avatar_src or e.meta.avatar_src == "") then
         e.meta.avatar_src = e.pending_avatar
+    end
+    if e.meta and e.pending_ctx and not e.meta.ctx then
+        e.meta.ctx = e.pending_ctx
     end
 
     batch.pending = batch.pending - 1
@@ -784,9 +853,15 @@ function on_message(event)
             local api_path = (e.sub == "models") and ("/api/models/" .. slug) or ("/api/" .. e.sub .. "/" .. slug)
             to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://" .. host .. api_path, hdrs = hdrs, proxy = proxy }
             to_submit[#to_submit + 1] = { idx = idx, stage = "readme", url = "https://" .. host .. "/" .. prefix .. slug .. "/raw/main/README.md", hdrs = hdrs, proxy = proxy }
+            if e.sub == "models" then
+                to_submit[#to_submit + 1] = { idx = idx, stage = "config", url = "https://" .. host .. "/" .. slug .. "/raw/main/config.json", hdrs = hdrs, proxy = proxy }
+            end
             to_submit[#to_submit + 1] = { idx = idx, stage = "avatar_org", url = "https://" .. host .. "/api/organizations/" .. e.owner .. "/overview", hdrs = hdrs, proxy = proxy }
         elseif e.kind == "ms" then
             to_submit[#to_submit + 1] = { idx = idx, stage = "meta", url = "https://modelscope.cn/api/v1/" .. e.sub .. "/" .. e.owner .. "/" .. e.repo, hdrs = ms_headers(), proxy = nil }
+            if e.sub == "models" then
+                to_submit[#to_submit + 1] = { idx = idx, stage = "config", url = "https://modelscope.cn/models/" .. e.owner .. "/" .. e.repo .. "/resolve/master/config.json", hdrs = ms_headers(), proxy = nil }
+            end
         end
     end
 

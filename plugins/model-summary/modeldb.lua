@@ -150,15 +150,28 @@ return function(jn)
         return tostring(n)
     end
 
+    local function clean_num_commas(s)
+        local prev
+        repeat
+            prev = s
+            s = s:gsub("(%d),(%d%d%d)", "%1%2")
+        until s == prev
+        return s
+    end
+
     local function ctx_from_readme(readme)
         if not readme or readme == "" then return nil end
-        for line in readme:sub(1, 8000):gmatch("[^\n]+") do
+        for line in readme:sub(1, 24000):gmatch("[^\n]+") do
             local low = line:lower()
-            local pos = low:find("context", 1, true) or line:find("上下文", 1, true)
+            local pos = low:find("context", 1, true)
+                or low:find("max_position_embeddings", 1, true)
+                or low:find("max_model_len", 1, true)
+                or line:find("上下文", 1, true)
             if pos then
-                local tail = line:sub(pos, math.min(#line, pos + 60))
-                local head = line:sub(math.max(1, pos - 24), pos)
+                local tail = line:sub(pos, math.min(#line, pos + 72))
+                local head = line:sub(math.max(1, pos - 40), pos)
                 local function parse(seg)
+                    seg = clean_num_commas(seg)
                     local wan = seg:match("(%d+%.?%d*)%s*万")
                     if wan then return tonumber(wan) * 10000 end
                     local num, unit = seg:match("(%d+%.?%d*)%s*([kKmM]?)")
@@ -180,6 +193,8 @@ return function(jn)
     local function model_ctx(e, mi)
         local c = tonumber(mi and mi.ctx)
         if c and c > 0 then return c end
+        local mc = tonumber(e.meta and e.meta.ctx)
+        if mc and mc > 0 then return mc end
         return ctx_from_readme(e.readme)
     end
 

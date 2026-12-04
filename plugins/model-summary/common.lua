@@ -151,6 +151,31 @@ return function(jn)
         return acc
     end
 
+    function M.b64_encode(data)
+        if not data or data == "" then return "" end
+        local acc, out, n = "", {}, #data
+        local FLUSH = 1024
+        for i = 1, n, 3 do
+            local b1 = data:byte(i)
+            local b2 = data:byte(i + 1)
+            local b3 = data:byte(i + 2)
+            local c1 = math.floor(b1 / 4)
+            local c2 = ((b1 % 4) * 16) + math.floor((b2 or 0) / 16)
+            local c3 = b2 and (((b2 % 16) * 4) + math.floor((b3 or 0) / 64)) or nil
+            local c4 = b3 and (b3 % 64) or nil
+            out[#out + 1] = B64_CHARS:sub(c1 + 1, c1 + 1)
+                .. B64_CHARS:sub(c2 + 1, c2 + 1)
+                .. (c3 and B64_CHARS:sub(c3 + 1, c3 + 1) or "=")
+                .. (c4 and B64_CHARS:sub(c4 + 1, c4 + 1) or "=")
+            if #out >= FLUSH then
+                acc = acc .. table.concat(out)
+                out = {}
+            end
+        end
+        if #out > 0 then acc = acc .. table.concat(out) end
+        return acc
+    end
+
     -- ----------------------------------------------------------------
     -- 有效 LLM 结果校验 & 群聊敏感词脱敏
     -- ----------------------------------------------------------------
