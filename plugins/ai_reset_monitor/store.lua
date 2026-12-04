@@ -11,6 +11,12 @@ return function(jn, common)
     local mem_seen = {}
     local probe_cache = {}
 
+    local function to_bool(v)
+        if v == true or v == 1 then return true end
+        local s = tostring(v or ""):lower()
+        return s == "t" or s == "true" or s == "1"
+    end
+
     function M.init()
         if db_ready or not (jn.database and jn.database.exec) then return end
         local sql = [[
@@ -64,31 +70,62 @@ return function(jn, common)
         return "arm:seen:" .. common.fnv1a_hex(event_key) .. ":" .. event_key:sub(1, 64)
     end
 
-    function M.has_seen(event_key)
-        if not event_key or event_key == "" then return true end
-        if mem_seen[event_key] then return true end
+    function M.get_seen_info(event_key, require_meta)
+        if not event_key or event_key == "" then
+            return { event_kind = "", notified = false }
+        end
+        local mem = mem_seen[event_key]
+        if type(mem) == "table" and (not require_meta or mem.event_kind ~= nil) then
+            return mem
+        end
         if jn.cache and jn.cache.get then
             local c = jn.cache.get(cache_key(event_key))
-            if type(c) == "table" and c.seen then
-                mem_seen[event_key] = true
-                return true
+            if type(c) == "table" and c.seen and (not require_meta or c.event_kind ~= nil) then
+                local info = {
+                    event_kind = tostring(c.event_kind or ""),
+                    notified = to_bool(c.notified),
+                }
+                if c.event_kind ~= nil then
+                    mem_seen[event_key] = info
+                end
+                return info
             end
         end
         if jn.database and jn.database.query then
             M.init()
             local rows, err = jn.database.query(
-                "SELECT event_key FROM " .. TABLE_SEEN .. " WHERE event_key = ? LIMIT 1",
+                "SELECT event_key, event_kind, notified FROM " .. TABLE_SEEN .. " WHERE event_key = ? LIMIT 1",
                 { event_key }
             )
             if not err and type(rows) == "table" and #rows > 0 then
-                mem_seen[event_key] = true
+                local r = rows[1]
+                local info = {
+                    event_kind = tostring(r.event_kind or ""),
+                    notified = to_bool(r.notified),
+                }
+                mem_seen[event_key] = info
                 if jn.cache and jn.cache.set then
-                    jn.cache.set(cache_key(event_key), { seen = true }, 30 * 86400)
+                    jn.cache.set(cache_key(event_key), {
+                        seen = true,
+                        event_kind = info.event_kind,
+                        notified = info.notified,
+                    }, 30 * 86400)
                 end
-                return true
+                return info
             end
         end
-        return false
+        return nil
+    end
+
+    function M.has_seen(event_key)
+        if not event_key or event_key == "" then return true end
+        return M.get_seen_info(event_key, false) ~= nil
+    end
+
+    function M.is_unrelated_unnotified(event_key)
+        if not event_key or event_key == "" then return false end
+        local info = M.get_seen_info(event_key, true)
+        return type(info) == "table" and info.event_kind == "unrelated" and not info.notified
     end
 
     function M.count_seen()
@@ -103,9 +140,18 @@ return function(jn, common)
         if not ev or not ev.event_key or ev.event_key == "" then return end
 
         local function persist_row(key, prod, kind, ttl, url, ts, pjson, is_notified)
-            mem_seen[key] = true
+            local prev = type(mem_seen[key]) == "table" and mem_seen[key] or nil
+            local upgrading_unrelated = prev and prev.event_kind == "unrelated" and not prev.notified
+            local final_notified = (prev and prev.notified) or (is_notified == true)
+            local final_kind = (not prev or upgrading_unrelated or (is_notified == true and tostring(kind or "") ~= "unrelated"))
+                and tostring(kind or "") or prev.event_kind
+            mem_seen[key] = { event_kind = final_kind, notified = final_notified }
             if jn.cache and jn.cache.set then
-                jn.cache.set(cache_key(key), { seen = true }, 30 * 86400)
+                jn.cache.set(cache_key(key), {
+                    seen = true,
+                    event_kind = final_kind,
+                    notified = final_notified,
+                }, 30 * 86400)
             end
             if not (jn.database and jn.database.exec) then return end
             M.init()
@@ -114,6 +160,25 @@ return function(jn, common)
                     (event_key, product, event_kind, title, source_url, announced_ts, payload_json, notified)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (event_key) DO UPDATE SET
+                    product = CASE
+                        WHEN ]] .. TABLE_SEEN .. [[.event_kind = 'unrelated' AND NOT ]] .. TABLE_SEEN .. [[.notified
+                        THEN EXCLUDED.product ELSE ]] .. TABLE_SEEN .. [[.product END,
+                    event_kind = CASE
+                        WHEN (]] .. TABLE_SEEN .. [[.event_kind = 'unrelated' AND NOT ]] .. TABLE_SEEN .. [[.notified)
+                             OR (EXCLUDED.notified AND EXCLUDED.event_kind <> 'unrelated')
+                        THEN EXCLUDED.event_kind ELSE ]] .. TABLE_SEEN .. [[.event_kind END,
+                    title = CASE
+                        WHEN (]] .. TABLE_SEEN .. [[.event_kind = 'unrelated' AND NOT ]] .. TABLE_SEEN .. [[.notified)
+                             OR (EXCLUDED.notified AND EXCLUDED.event_kind <> 'unrelated')
+                        THEN EXCLUDED.title ELSE ]] .. TABLE_SEEN .. [[.title END,
+                    source_url = CASE
+                        WHEN (]] .. TABLE_SEEN .. [[.event_kind = 'unrelated' AND NOT ]] .. TABLE_SEEN .. [[.notified)
+                             OR (EXCLUDED.notified AND EXCLUDED.event_kind <> 'unrelated')
+                        THEN EXCLUDED.source_url ELSE ]] .. TABLE_SEEN .. [[.source_url END,
+                    payload_json = CASE
+                        WHEN (]] .. TABLE_SEEN .. [[.event_kind = 'unrelated' AND NOT ]] .. TABLE_SEEN .. [[.notified)
+                             OR (EXCLUDED.notified AND EXCLUDED.event_kind <> 'unrelated')
+                        THEN EXCLUDED.payload_json ELSE ]] .. TABLE_SEEN .. [[.payload_json END,
                     notified = ]] .. TABLE_SEEN .. [[.notified OR EXCLUDED.notified
             ]]
             local _, err = jn.database.exec(sql, {
@@ -319,21 +384,27 @@ return function(jn, common)
         return rows
     end
 
-    function M.recent_for_product(product, lookback_sec, now_ts)
+    function M.recent_for_product(product, lookback_sec, now_ts, limit)
         if not product or product == "" or not (jn.database and jn.database.query) then return {} end
         M.init()
         local cutoff = (now_ts or os.time()) - math.max(60, tonumber(lookback_sec) or 3600)
+        local cap = math.max(1, tonumber(limit) or 20)
         local sql = [[
             SELECT event_key, product, event_kind, title, source_url, announced_ts, payload_json
             FROM ]] .. TABLE_SEEN .. [[
             WHERE product = ?
               AND announced_ts >= ?
-              AND event_kind NOT IN ('unrelated', 'seed', 'active', 'cleared', 'incident_suppressed', 'incident_notified')
-            ORDER BY announced_ts ASC, created_at ASC
+              AND event_kind NOT IN ('', 'unrelated', 'seed', 'active', 'cleared', 'incident_suppressed', 'incident_notified')
+            ORDER BY announced_ts DESC, created_at DESC
+            LIMIT ?
         ]]
-        local rows, err = jn.database.query(sql, { product, cutoff })
+        local rows, err = jn.database.query(sql, { product, cutoff, cap })
         if err or type(rows) ~= "table" then return {} end
-        return rows
+        local asc = {}
+        for i = #rows, 1, -1 do
+            asc[#asc + 1] = rows[i]
+        end
+        return asc
     end
 
     function M.has_open_status_incident(now_ts)

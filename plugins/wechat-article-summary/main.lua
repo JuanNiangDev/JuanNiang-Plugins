@@ -221,17 +221,65 @@ end
 -- --------------------------------------------------------------------
 -- HTML 解析（微信文章页）
 -- --------------------------------------------------------------------
--- 提取 meta 信息：og:title / og:description / 封面图 / 公众号名（var nickname，作者 js_author_name 不用）
+local function html_unescape(s)
+    if not s or s == "" then return "" end
+    -- &amp; 最后解码：避免 &amp;lt; 这类双重编码被提前解成 <
+    s = s:gsub("&nbsp;", " "):gsub("&lt;", "<"):gsub("&gt;", ">")
+    s = s:gsub("&#39;", "'"):gsub("&quot;", '"'):gsub("&amp;", "&")
+    return s
+end
+
+local function clean_meta_field(s)
+    if not s or s == "" then return "" end
+    s = s:gsub("<[^>]+>", " ")
+    s = html_unescape(s):gsub("%s+", " ")
+    return s:gsub("^%s+", ""):gsub("%s+$", "")
+end
+
+local function normalize_author(author, account)
+    local a = clean_meta_field(author)
+    local acc = clean_meta_field(account)
+    if a == "" or a == acc then return "" end
+    if a == "佚名" or a == "匿名" or a == "转载" or a == "原创" or a == "公众号" then
+        return ""
+    end
+    return a
+end
+
+local function pick_author(candidates, account)
+    for _, raw in ipairs(candidates) do
+        local norm = normalize_author(raw, account)
+        if norm ~= "" then return norm end
+    end
+    return ""
+end
+
+-- 提取 meta 信息：og:title / og:description / 封面图 / 公众号名 / 独立作者名
 local function extract_meta(html)
     local title = html:match('property="og:title" content="([^"]*)"') or ""
     local desc = html:match('property="og:description" content="([^"]*)"') or ""
     local cover = html:match('property="og:image" content="([^"]*)"') or ""
-    local account = html:match('var nickname = htmlDecode%("([^"]*)"%)')
-        or html:match('var nickname = "([^"]*)"')
-        or html:match("nick_name: '([^']*)'")
-        or ""
-    account = account:gsub("^%s+", ""):gsub("%s+$", "")
-    return title, desc, cover, account
+    local account = ""
+    for _, cand in ipairs({
+        html:match('var nickname = htmlDecode%("([^"]*)"%)'),
+        html:match('var nickname = "([^"]*)"'),
+        html:match("nick_name: '([^']*)'"),
+        html:match('<a[^>]*id="js_name"[^>]*>(.-)</a>'),
+    }) do
+        local cleaned = clean_meta_field(cand)
+        if cleaned ~= "" then
+            account = cleaned
+            break
+        end
+    end
+    local author = pick_author({
+        html:match('<span[^>]*id="js_author_name_text"[^>]*>(.-)</span>') or "",
+        html:match('<span[^>]*id="js_author_name"[^>]*>(.-)</span>') or "",
+        html:match("author:%s*'([^']*)'") or "",
+        html:match('<meta[^>]+name="author"[^>]+content="([^"]*)"') or "",
+        html:match('<meta[^>]+property="og:article:author"[^>]+content="([^"]*)"') or "",
+    }, account)
+    return title, desc, cover, account, author
 end
 
 -- 提取正文容器：id="js_content" 开标签之后到其配对 </div>（div 深度计数，
@@ -269,9 +317,7 @@ local function html_to_text(html)
     text = text:gsub("<script[^>]*>.-</script>", " ")
     text = text:gsub("<style[^>]*>.-</style>", " ")
     text = text:gsub("<[^>]+>", " ")
-    -- &amp; 最后解码：避免 &amp;lt; 这类双重编码被提前解成 <
-    text = text:gsub("&nbsp;", " "):gsub("&lt;", "<"):gsub("&gt;", ">")
-    text = text:gsub("&#39;", "'"):gsub("&quot;", '"'):gsub("&amp;", "&")
+    text = html_unescape(text)
     text = text:gsub("%s+", " ")
     return text:gsub("^%s+", ""):gsub("%s+$", "")
 end
@@ -428,7 +474,7 @@ end
 -- 解析文章页：成功返回 meta 表，失败返回 nil + 错误文案
 local function parse_article(body)
     if not body or body == "" then return nil, "抓取失败：空响应" end
-    local title, desc, cover, account = extract_meta(body)
+    local title, desc, cover, account, author = extract_meta(body)
     -- 经典格式：id="js_content" 容器 → 纯文本 + 有序图片（data-src）
     local body_html = extract_body(body)
     if body_html ~= "" then
@@ -441,6 +487,7 @@ local function parse_article(body)
             desc = desc,
             cover = cover,
             account = account,
+            author = author,
             content = truncate(content),
             images = extract_images(body_html),
             image_mode = "cover",
@@ -458,14 +505,17 @@ local function parse_article(body)
         if content == "" then content = cgi_text_to_text(cgi_string(cgi, "content")) end
         if content ~= "" then
             local cgi_title = cgi_string(cgi, "title")
-            local cgi_account = cgi_string(cgi, "nick_name")
+            local cgi_account = clean_meta_field(cgi_string(cgi, "nick_name"))
+            local final_account = cgi_account ~= "" and cgi_account or account
+            local final_author = pick_author({ cgi_string(cgi, "author"), author }, final_account)
             local cgi_cover = cgi_string(cgi, "cdn_url")
             local images = extract_cgi_images(cgi)
             return {
                 title = cgi_title ~= "" and cgi_title or title,
                 desc = desc,
                 cover = (cgi_cover ~= "" and cgi_cover) or cover or (images[1] or ""),
-                account = cgi_account ~= "" and cgi_account or account,
+                account = final_account,
+                author = final_author,
                 content = truncate(content),
                 images = images,
                 image_mode = "all",
@@ -483,6 +533,7 @@ local function parse_article(body)
         desc = desc,
         cover = cover,
         account = account,
+        author = author,
         content = truncate(content),
         images = extract_page_images(body),
         image_mode = "cover",
@@ -498,11 +549,13 @@ local function article_cache_get(e)
     local v = jn.cache.get(article_cache_key(e))
     if type(v) ~= "table" then return nil end
     if not v.summary then return nil end
-    -- 缓存结构升级：旧缓存无 account、无 cover 或图文支持前无 images，视为未命中重建
-    if not v.account or not v.cover or not v.images then return nil end
-    -- 恢复抓取期 meta（标题/公众号名/封面图/图片/图片模式），缓存命中时输出段完整
+    -- 缓存结构升级：旧缓存无 account、无 author 字段、无 cover 或图文支持前无 images，视为未命中重建
+    if not v.account or v.author == nil or not v.cover or not v.images then return nil end
+    -- 恢复抓取期 meta（标题/公众号名/独立作者/封面图/图片/图片模式），缓存命中时输出段完整
     -- 旧缓存没有 image_mode：按普通文章处理，只发封面
-    e.meta = { title = v.title or "", account = v.account or "", cover = v.cover or "", desc = "",
+    local acc = clean_meta_field(v.account or "")
+    local auth = normalize_author(v.author or "", acc)
+    e.meta = { title = v.title or "", account = acc, author = auth, cover = v.cover or "", desc = "",
                images = v.images or {}, image_mode = v.image_mode or "cover" }
     return v
 end
@@ -552,6 +605,7 @@ local function article_input_for_llm(e, idx)
     local s = "【文章 " .. idx .. "】"
     if m.title and m.title ~= "" then s = s .. "\n标题：" .. m.title end
     if m.account and m.account ~= "" then s = s .. "\n公众号：" .. m.account end
+    if m.author and m.author ~= "" then s = s .. "\n作者：" .. m.author end
     if m.desc and m.desc ~= "" then s = s .. "\n简介：" .. m.desc end
     s = s .. "\n链接：" .. e.url
     if m.content and m.content ~= "" then
@@ -572,10 +626,19 @@ local function compose_section(e)
         lines[#lines + 1] = "📰 " .. title .. WATERMARK -- 标题尾部附零宽水印（编码 WM_TEXT）
         watermark_attached = true
     end
-    -- 公众号名（来自 var nickname），抓不到则不显示该行；无标题时水印挂到公众号名行
+    -- 公众号名（及独立作者名：仅当作者非空且不同于公众号名时展示 "公众号 | 作者"）；无标题时水印挂到该行
     local account = (e.meta and e.meta.account) or ""
-    if account ~= "" then
-        lines[#lines + 1] = "📖 " .. account .. (not watermark_attached and WATERMARK or "")
+    local author = normalize_author((e.meta and e.meta.author) or "", account)
+    local source_line = ""
+    if account ~= "" and author ~= "" then
+        source_line = account .. " | " .. author
+    elseif account ~= "" then
+        source_line = account
+    elseif author ~= "" then
+        source_line = author
+    end
+    if source_line ~= "" then
+        lines[#lines + 1] = "📖 " .. source_line .. (not watermark_attached and WATERMARK or "")
         watermark_attached = true
     end
 
@@ -709,7 +772,41 @@ local function via_text(target, text, quote_id)
     return jn.onebot11.send_private_msg(target.target_id, segs)
 end
 
--- 投递：≥ merge_threshold（默认 3）篇才合并转发，否则每篇一条普通消息（文本 + 封面）
+local function send_forward_sync(t, nodes)
+    if t.message_type == "group" then
+        return jn.onebot11.send_group_forward_msg_sync(t.target_id, nodes)
+    end
+    return jn.onebot11.send_private_forward_msg_sync(t.target_id, nodes)
+end
+
+local function nodes_without_images(nodes)
+    local out, removed = {}, false
+    for _, n in ipairs(nodes or {}) do
+        if type(n.content) == "table" then
+            local kept = {}
+            for _, seg in ipairs(n.content) do
+                if type(seg) == "table" and seg.type == "image" then
+                    removed = true
+                else
+                    kept[#kept + 1] = seg
+                end
+            end
+            if #kept > 0 then
+                out[#out + 1] = { user_id = n.user_id, nickname = n.nickname, content = kept }
+            end
+        elseif n.content ~= nil and n.content ~= "" then
+            out[#out + 1] = { user_id = n.user_id, nickname = n.nickname, content = n.content }
+        end
+    end
+    return out, removed
+end
+
+local function is_timeout_err(err)
+    local s = tostring(err or ""):lower()
+    return s:find("timeout", 1, true) ~= nil or s:find("deadline exceeded", 1, true) ~= nil
+end
+
+-- 投递：≥ forward_min_count（默认 1）篇走合并转发；带图转发超时/失败先降级为纯文本合并转发，再失败才发普通消息
 -- merge_forward 关掉则永不合并转发；转发能力不可用时也走普通消息
 local function deliver(batch)
     local entries = {}
@@ -722,8 +819,8 @@ local function deliver(batch)
     pcall(persist_wx_history, batch.target, entries)
 
     local t = batch.target
-    local threshold = math.max(1, cfg_num("batch_threshold", 3))
-    local want_forward = cfg_bool("merge_forward", true) and #entries >= threshold
+    local fmin = math.max(1, cfg_num("forward_min_count", cfg_num("batch_threshold", 1)))
+    local want_forward = cfg_bool("merge_forward", true) and #entries >= fmin
     local can_forward = (t.message_type == "group" and jn.onebot11.send_group_forward_msg_sync ~= nil)
         or (t.message_type ~= "group" and jn.onebot11.send_private_forward_msg_sync ~= nil)
 
@@ -735,27 +832,66 @@ local function deliver(batch)
         for _, e in ipairs(entries) do
             nodes[#nodes + 1] = { user_id = uin, nickname = nick, content = section_segments(e) }
         end
-        local _, ferr
-        if t.message_type == "group" then
-            _, ferr = jn.onebot11.send_group_forward_msg_sync(t.target_id, nodes)
-        else
-            _, ferr = jn.onebot11.send_private_forward_msg_sync(t.target_id, nodes)
-        end
+        local _, ferr = send_forward_sync(t, nodes)
         if ferr == nil then return end
+
+        local text_nodes, removed = nodes_without_images(nodes)
+        if removed and #text_nodes > 0 then
+            local _, ferr2 = send_forward_sync(t, text_nodes)
+            if ferr2 == nil then
+                jn.log.warn("[wechat-article-summary] 合并转发带图失败，已降级为纯文本合并转发: " .. tostring(ferr))
+                return
+            end
+            if is_timeout_err(ferr2) then
+                jn.log.warn("[wechat-article-summary] 纯文本合并转发等待回包超时，按已投递处理以防重复: " .. tostring(ferr2))
+                return
+            end
+            ferr = ferr2
+        elseif is_timeout_err(ferr) then
+            jn.log.warn("[wechat-article-summary] 合并转发等待回包超时，按已投递处理以防重复: " .. tostring(ferr))
+            return
+        end
         jn.log.warn("[wechat-article-summary] 合并转发失败，改用普通消息: " .. tostring(ferr))
     end
 
-    -- 普通转发：每篇一条消息（文本总结 + 封面），首条带引用
+    -- 普通转发：每篇一条消息（文本总结 + 封面），首条带引用；封面失败时直接发纯文本总结，不补发图片
     for i, e in ipairs(entries) do
         local segs = section_segments(e)
         if i == 1 and t.reply_quote and t.message_id ~= nil
             and tostring(t.message_id) ~= "" and tostring(t.message_id) ~= "0" then
             table.insert(segs, 1, { type = "reply", data = { id = tostring(t.message_id) } })
         end
-        if t.message_type == "group" then
-            jn.onebot11.send_group_msg(t.target_id, segs)
-        else
-            jn.onebot11.send_private_msg(t.target_id, segs)
+        local text_segs, has_img = {}, false
+        for _, seg in ipairs(segs) do
+            if type(seg) == "table" and seg.type == "image" then
+                has_img = true
+            else
+                text_segs[#text_segs + 1] = seg
+            end
+        end
+        local sent_done = false
+        if has_img then
+            local sync_fn = (t.message_type == "group") and jn.onebot11.send_group_msg_sync
+                or jn.onebot11.send_private_msg_sync
+            if sync_fn then
+                local ok, serr = sync_fn(t.target_id, segs)
+                if ok then
+                    sent_done = true
+                elseif is_timeout_err(serr) then
+                    jn.log.warn("[wechat-article-summary] 图文普通消息等待回包超时，按已投递处理以防重复: " .. tostring(serr))
+                    sent_done = true
+                else
+                    jn.log.warn("[wechat-article-summary] 封面发送失败，直接发纯文本总结（不补发图片）: " .. tostring(serr))
+                    segs = text_segs
+                end
+            end
+        end
+        if not sent_done then
+            if t.message_type == "group" then
+                jn.onebot11.send_group_msg(t.target_id, segs)
+            else
+                jn.onebot11.send_private_msg(t.target_id, segs)
+            end
         end
     end
 end
@@ -776,6 +912,22 @@ end
 
 -- LLM 上下文表：req_id → batch（llm.chat_async 回调不带 ctx）
 local llm_ctx = {}
+
+-- 单批 LLM 超时（秒）：单篇基准 llm_timeout（默认 60）× 篇数自适应
+local function batch_llm_timeout(count)
+    local per_article = math.max(1, cfg_num("llm_timeout", 60))
+    return per_article * math.max(1, tonumber(count) or 1)
+end
+
+local function submit_llm_chat(batch)
+    local timeout = batch.llm_timeout or batch_llm_timeout(#(batch.llm_usable or {}))
+    local rid = jn.llm.chat_async(batch.llm_messages, { timeout = timeout })
+    if not rid or rid == 0 then
+        return false
+    end
+    llm_ctx[rid] = batch
+    return true
+end
 
 -- 全部文章抓取就绪 → 单次 LLM 调用（防重复触发）
 local function start_llm(batch)
@@ -801,15 +953,15 @@ local function start_llm(batch)
         { role = "system", content = llm_system_prompt() },
         { role = "user", content = table.concat(parts, "\n\n") },
     }
+    batch.llm_usable = usable
     batch.llm_messages = messages -- 失败重试复用
-    local rid = jn.llm.chat_async(messages, { timeout = cfg_num("llm_timeout", 60) })
-    if not rid or rid == 0 then
+    batch.llm_timeout = batch_llm_timeout(#usable)
+    if not submit_llm_chat(batch) then
         jn.log.warn("[wechat-article-summary] llm.chat_async 提交失败，降级为无摘要发送")
         compose_and_send(batch)
         return
     end
-    batch.llm_usable = usable
-    llm_ctx[rid] = batch
+    jn.log.info("[wechat-article-summary] 提交 LLM 总结: 篇数=" .. #usable .. " timeout=" .. batch.llm_timeout .. "s")
 end
 
 -- 全部抓取处理完毕时的检查点
@@ -872,18 +1024,26 @@ function on_chat_response(req_id, content, err)
 
     local usable = batch.llm_usable or {}
     if err and err ~= "" then
-        -- Provider 瞬时失败（如网关 connection reset）重试最多 2 次
+        local timeout = batch.llm_timeout or batch_llm_timeout(#usable)
+        -- 客户端已等待完整 60×n 仍触发 deadline exceeded 时，不再重复整轮耗时；仅对非 deadline 瞬时错误做短暂退避重试
+        local is_deadline = tostring(err):lower():find("deadline exceeded", 1, true) ~= nil
         local tries = (batch.llm_retries or 0) + 1
-        if tries <= 2 and batch.llm_messages then
+        if not is_deadline and tries <= 2 and batch.llm_messages then
             batch.llm_retries = tries
-            local rid = jn.llm.chat_async(batch.llm_messages, { timeout = cfg_num("llm_timeout", 60) })
-            if rid and rid ~= 0 then
-                jn.log.warn("[wechat-article-summary] LLM 失败重试(" .. tries .. "/2): " .. tostring(err))
-                llm_ctx[rid] = batch
+            if jn.timer and jn.timer.after then
+                local delay = 2 * tries
+                local tid = jn.timer.after(delay, { action = "wx_llm_retry", batch = batch })
+                if tid and tid ~= 0 then
+                    jn.log.warn("[wechat-article-summary] LLM 失败，将在 " .. delay .. "s 后重试(" .. tries .. "/2, timeout=" .. timeout .. "s): " .. tostring(err))
+                    return
+                end
+            end
+            if submit_llm_chat(batch) then
+                jn.log.warn("[wechat-article-summary] LLM 失败重试(" .. tries .. "/2, timeout=" .. timeout .. "s): " .. tostring(err))
                 return
             end
         end
-        jn.log.warn("[wechat-article-summary] LLM 总结失败: " .. tostring(err))
+        jn.log.warn("[wechat-article-summary] LLM 总结失败(timeout=" .. timeout .. "s): " .. tostring(err))
         compose_and_send(batch)
         return
     end
@@ -905,6 +1065,7 @@ function on_chat_response(req_id, content, err)
                     type = r.type and tostring(r.type) or "",
                     title = (e.meta and e.meta.title) or (r.title and tostring(r.title)) or "",
                     account = (e.meta and e.meta.account) or "",
+                    author = (e.meta and e.meta.author) or "",
                     cover = (e.meta and e.meta.cover) or "",
                     summary = r.summary and tostring(r.summary) or "",
                     images = (e.meta and e.meta.images) or {},
@@ -940,27 +1101,25 @@ end
 
 -- 构建批次：过滤缓存/在途去重，返回 entries 与需抓取的 index 列表
 local function build_batch(all)
-    local max = cfg_num("max_articles", 5)
     local entries, uncached = {}, {}
+    local dedup_ttl = batch_llm_timeout(#all)
     for _, e in ipairs(all) do
-        if #entries >= max then
-            jn.log.info("[wechat-article-summary] 单条链接数超过 " .. max .. "，忽略后续")
-            break
-        end
         local cached = article_cache_get(e)
         if cached then
             e.llm = cached
             e.done = true
         else
             local dedup = jn.cache.get("dedup:" .. e.key)
-            local d = tonumber(dedup)
-            -- 缓存值非数字视为缺失（防污染）；去重窗口用 llm_timeout，
+            local ts_s, ttl_s = tostring(dedup or ""):match("^(%d+):?(%d*)$")
+            local d = tonumber(ts_s)
+            local active_ttl = (ttl_s ~= "" and tonumber(ttl_s)) or dedup_ttl
+            -- 缓存值非数字视为缺失（防污染）；去重窗口随批次 60×n 自适应，
             -- 保证在途标记覆盖整个 LLM 处理周期
-            if dedup and d and (os.time() - d < cfg_num("llm_timeout", 60)) then
+            if dedup and d and (os.time() - d < active_ttl) then
                 e.done = true
                 e.skipped = true -- 正在被其他消息处理，跳过
             else
-                jn.cache.set("dedup:" .. e.key, os.time(), cfg_num("llm_timeout", 60))
+                jn.cache.set("dedup:" .. e.key, tostring(os.time()) .. ":" .. tostring(dedup_ttl), dedup_ttl)
                 e.owned_dedup = true -- 本批次自己设置的去重标记，完成后只清自己的
                 uncached[#uncached + 1] = #entries + 1
             end
@@ -1000,11 +1159,30 @@ local function start_pipeline(target, parsed)
 end
 
 -- --------------------------------------------------------------------
--- 跨消息攒批：同群同一人 batch_window 秒内的公众号链接合并投递
--- 收到最后一条起等 batch_window 秒（防抖滑动窗口），攒满 batch_threshold 条立即发送
+-- 跨消息攒批：群聊/私聊 batch_window 秒内的公众号链接合并投递
+-- 收到最后一条起等 batch_window 秒（防抖滑动窗口），攒满 batch_max_count 篇提前发一批
 -- --------------------------------------------------------------------
 local BUF = {}
 local buf_seq = 0
+
+local function ensure_buffer(key, event, target_id)
+    local b = BUF[key]
+    if not b then
+        b = {
+            entries = {},
+            seq = 0,
+            has_timer = false,
+            target = {
+                message_type = event.message_type,
+                target_id = target_id,
+                message_id = event.message_id,
+                reply_quote = cfg_bool("reply_quote", true),
+            },
+        }
+        BUF[key] = b
+    end
+    return b
+end
 
 local function flush_buffer(key)
     local b = BUF[key]
@@ -1014,12 +1192,18 @@ local function flush_buffer(key)
 end
 
 function on_timer_response(req_id, ctx, result, err)
-    if type(ctx) == "table" and ctx.action == "wx_batch_flush" then
+    if type(ctx) ~= "table" then return end
+    if ctx.action == "wx_batch_flush" then
         local b = BUF[ctx.key]
-        -- 代际号不匹配说明这批已因攒满提前发出，旧 timer 到点空转
+        -- 代际号不匹配说明期间收到新链接重设了窗口，或已攒满提前发出，旧 timer 空转
         if b and b.seq == ctx.seq then
             jn.log.info("[wechat-article-summary] 攒批窗口到点，发送 " .. #b.entries .. " 篇")
             flush_buffer(ctx.key)
+        end
+    elseif ctx.action == "wx_llm_retry" and ctx.batch then
+        if not submit_llm_chat(ctx.batch) then
+            jn.log.warn("[wechat-article-summary] LLM 退避重试提交失败，降级为无摘要发送")
+            compose_and_send(ctx.batch)
         end
     end
 end
@@ -1039,48 +1223,67 @@ function on_message(event)
     local parsed = parse_urls(raw)
     if #parsed == 0 then return false, false end -- 只处理公众号链接，其它（GitHub 等）不碰
 
-    local target_id = (event.group_id ~= 0 and event.group_id) or event.user_id
-    local key = tostring(target_id) .. ":" .. tostring(event.user_id)
-    local b = BUF[key]
-    if not b then
-        b = {
-            entries = {},
-            seq = 0,
-            target = {
-                message_type = event.message_type,
-                target_id = target_id,
-                message_id = event.message_id,
-                reply_quote = cfg_bool("reply_quote", true),
-            },
-        }
-        BUF[key] = b
+    -- 单条消息最多取 max_articles 篇
+    local msg_max = math.max(1, cfg_num("max_articles", 5))
+    if #parsed > msg_max then
+        jn.log.info("[wechat-article-summary] 单条链接数超过 " .. msg_max .. "，忽略后续")
+        local cut = {}
+        for i = 1, msg_max do cut[i] = parsed[i] end
+        parsed = cut
     end
 
-    -- 窗口内同链接只收一次
-    local seen = {}
-    for _, e in ipairs(b.entries) do seen[e.key] = true end
+    local target_id = (event.group_id ~= 0 and event.group_id) or event.user_id
+    local per_group = cfg_bool("batch_per_group", true)
+    local key
+    if event.message_type == "group" and per_group then
+        key = "group:" .. tostring(target_id)
+    else
+        key = tostring(event.message_type or "private") .. ":" .. tostring(target_id) .. ":" .. tostring(event.user_id)
+    end
+
+    local window = cfg_num("batch_window", 60)
+    local batch_max = math.max(0, cfg_num("batch_max_count", 10))
+    local added = 0
+
     for _, e in ipairs(parsed) do
-        if not seen[e.key] then
-            seen[e.key] = true
+        local b = ensure_buffer(key, event, target_id)
+        local dup = false
+        for _, prev in ipairs(b.entries) do
+            if prev.key == e.key then
+                dup = true
+                break
+            end
+        end
+        if not dup then
             b.entries[#b.entries + 1] = e
+            added = added + 1
+            if window <= 0 then
+                -- window <= 0 在循环外统一 flush，保留同条消息内多篇合并能力
+            elseif batch_max > 0 and #b.entries >= batch_max then
+                jn.log.info("[wechat-article-summary] 攒满 " .. #b.entries .. " 篇，立即发送")
+                flush_buffer(key)
+            end
         end
     end
 
-    local threshold = math.max(1, cfg_num("batch_threshold", 3))
-    local window = cfg_num("batch_window", 60)
-    if #b.entries >= threshold or window <= 0 then
-        jn.log.info("[wechat-article-summary] 攒满 " .. #b.entries .. " 篇，立即发送")
+    local b = BUF[key]
+    if not b or #b.entries == 0 then return true, false end
+
+    if window <= 0 then
         flush_buffer(key)
         return true, false
     end
 
-    -- 防抖滑动窗口：每收到新链接都重置为等待满 batch_window（默认 60s）
+    -- 防抖滑动窗口：每收到新链接都重置为等待满 batch_window 秒；无 timer 能力时立即发送
     if jn.timer and jn.timer.after then
-        buf_seq = buf_seq + 1
-        b.seq = buf_seq -- 旧 timer 因代际号失效
-        jn.timer.after(window, { action = "wx_batch_flush", key = key, seq = b.seq })
+        if added > 0 or not b.has_timer then
+            buf_seq = buf_seq + 1
+            b.seq = buf_seq -- 旧 timer 因代际号失效
+            b.has_timer = true
+            jn.timer.after(window, { action = "wx_batch_flush", key = key, seq = b.seq })
+        end
     else
-        flush_buffer(key) -- 无 timer 能力时立即发送
+        flush_buffer(key)
     end
     return true, false -- 消费：不进 Agent
 end

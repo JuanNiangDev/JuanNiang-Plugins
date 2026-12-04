@@ -1,0 +1,97 @@
+# ====================================================================
+# group-relay 跨群插件消息合并转发插件配置
+# ====================================================================
+
+configs:
+  - key: enabled
+    type: bool
+    label: 启用跨群消息转发
+    description: 仅拦截并转发由插件发出的群消息（不转发大模型普通聊天与人工消息）
+    default: true
+
+  - key: hold_window
+    type: string
+    label: 消息撤回观察延迟窗口（秒）
+    description: 全量受路由插件消息先进入观察队列等待的秒数（默认 1800 = 30 分钟；设为 0 则不延迟、立刻进入转发窗口）；期间若原消息或机器人回复被撤回则移出队列不转发
+    default: "1800"
+
+  - key: relay_window
+    type: string
+    label: 合并转发聚合间隔窗口（秒）
+    description: 汇总同一目标群内待转发消息及连续两轮转发之间的间隔秒数（默认 60；设为 0 则无聚合冷却直接转发）
+    default: "60"
+
+  - key: block_recalled
+    type: bool
+    label: 撤回消息移出队列不转发
+    description: 监听源群 group_recall 撤回通知，若原触发消息或机器人总结消息被撤回则立刻移出队列
+    default: true
+
+  - key: verify_before_send
+    type: bool
+    label: 发送前二次核验未撤回
+    description: 正式投递到目标群前调用 get_msg 再次校验消息仍存在，防止断线/重启漏收撤回事件
+    default: true
+
+  - key: delay_mode
+    type: string
+    label: 延时模式（sliding / fixed）
+    description: sliding = 叠加防抖延时（每收到新消息重置 60s 倒计时）；fixed = 同时固定延时（从首批第一条起固定倒计时，期间到达的同批发出）
+    default: "sliding"
+
+  - key: batch_max_count
+    type: string
+    label: 单批最多攒几条
+    description: 单个目标群队列达到该条数时立即发出，0 = 不限制条数、仅等窗口到期
+    default: "20"
+
+  - key: merge_forward
+    type: bool
+    label: 目标群使用合并转发卡片
+    description: 开启后将同一目标群攒批的消息打包为一条 QQ 合并聊天记录发出；关闭则逐条发送普通消息
+    default: true
+
+  - key: forward_min_count
+    type: string
+    label: 合并转发门槛（条）
+    description: 攒批条数 ≥ 该值时走合并转发（默认 1 即单条也以聊天记录卡片转发）
+    default: "1"
+
+  - key: forward_sender_name
+    type: string
+    label: 转发节点昵称
+    description: 合并转发聊天记录内节点展示昵称；留空则使用机器人自己的昵称
+    default: ""
+
+  - key: allow_reply_messages
+    type: bool
+    label: 允许转发包含引用回复的插件消息
+    description: 如插件回复触发消息时附带的 reply 引用输出；规则内也可显式写 reply / normal 控制
+    default: true
+
+  - key: strip_reply_segment
+    type: bool
+    label: 跨群转发时剥离原群引用段
+    description: 建议开启：原群 message_id 在目标群无效，保留可能导致转发失败
+    default: true
+
+  - key: attach_source_header
+    type: bool
+    label: 在转发内容顶部标注来源信息
+    description: 为每条转发内容附带轻量来源行（例如来源插件/群号），关闭则原样转发
+    default: false
+
+  - key: dedup_ttl
+    type: string
+    label: 目标群相同内容去重秒数
+    description: 同一条内容在不同来源群短时间内重复触发到同一个目标群时的去重窗口，默认 600 秒（0 = 不去重）
+    default: "600"
+
+  - key: rules
+    type: list
+    label: 转发路由规则
+    description: 格式为「源群号 | 插件类型列表(逗号分隔，支持别名如 github/model/wechat/x/bilibili/arxiv，可用 :reply 或 * ) | 目标群号(逗号分隔)」
+    default:
+      - "903124989 | wechat-article-summary,repo-intro,model-summary,x-status-summary,bilibili-summary,arxiv-summary | 1092057405,457872159"
+      - "1077661680 | repo-intro,model-summary | 1092057405"
+      - "457872159 | repo-intro,model-summary,arxiv-summary | 1092057405"

@@ -1,0 +1,16 @@
+name: "model-summary"
+version: "1.1.0"
+author: "excniesNIED"
+description: "Hugging Face（含 hf-mirror）与 ModelScope（魔搭）AI 模型、数据集及 Space 总结插件，支持组织/个人头像获取与动态高度 C-1 卡片渲染"
+entry: "main.lua"
+permissions:
+  - onebot11
+  - http
+  - cache
+  - llm
+  - file
+  - t2i
+  - timer
+  - database
+system: false
+enabled: true
