@@ -11,15 +11,15 @@ configs:
 
   - key: hold_window
     type: string
-    label: 消息撤回观察延迟窗口（秒）
-    description: 全量受路由插件消息先进入观察队列等待的秒数（默认 1800 = 30 分钟；设为 0 则不延迟、立刻进入转发窗口）；期间若原消息或机器人回复被撤回则移出队列不转发
-    default: "1800"
+    label: 单条最低防撤回冷静期（秒）
+    description: 可选的单条最低停留秒数（默认 0 = 仅依赖下方攒批窗口期间的 group_recall 撤回监听与发前二次核验；若设为如 120，则同桶内未满该秒数的新消息会顺延到下一批，不再把全队列拆散）
+    default: "0"
 
   - key: relay_window
     type: string
-    label: 合并转发聚合间隔窗口（秒）
-    description: 汇总同一目标群内待转发消息及连续两轮转发之间的间隔秒数（默认 60；设为 0 则无聚合冷却直接转发）
-    default: "60"
+    label: 合并转发攒批窗口（秒）
+    description: 同一目标群攒批打包及两轮转发间隔窗口秒数（默认 3600 = 1 小时；设 0 则不攒批直接转发）
+    default: "3600"
 
   - key: block_recalled
     type: bool
@@ -35,9 +35,9 @@ configs:
 
   - key: delay_mode
     type: string
-    label: 延时模式（sliding / fixed）
-    description: sliding = 叠加防抖延时（每收到新消息重置 60s 倒计时）；fixed = 同时固定延时（从首批第一条起固定倒计时，期间到达的同批发出）
-    default: "sliding"
+    label: 延时模式（fixed / sliding）
+    description: fixed = 固定窗口（默认，从每批第一条起固定倒计时，期间到达的同批打包发出）；sliding = 叠加防抖延时（每收到新消息重置倒计时）
+    default: "fixed"
 
   - key: batch_max_count
     type: string
