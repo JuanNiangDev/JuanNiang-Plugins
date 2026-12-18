@@ -2,7 +2,7 @@
 
 识别群聊/私聊中发送的微信公众号文章链接（`mp.weixin.qq.com/s/...` 短链与长链均支持），自动抓取文章正文，由主程序 LLM 按文章类型总结核心内容。
 
-跨消息攒批（防刷屏）：同群同一人的公众号链接进入缓冲区，首条起算 `batch_window` 秒（默认 60）内的链接并入同一批，攒满 `batch_threshold` 条（默认 3）立即发送；一批默认合并成**一条合并转发**，每条链接一个节点（标题 + 公众号 + 摘要 + 原文链接 + 正文封面一张），转发不可用时降级为 ≤1500 字文本，绝不逐条刷屏。只识别 `mp.weixin.qq.com`，GitHub 等其它链接不参与攒批。
+跨消息攒批（防刷屏）：默认按群共享防抖滑动窗口（`batch_per_group` 可切为按人），每次收到新公众号链接都会重新倒计时 `batch_window` 秒（默认 60），累计达到 `batch_max_count` 篇（默认 10，`0` 则只按窗口到期发）立即先发一批；汇总文章数 ≥ `forward_min_count`（默认 1）时合并成**一条合并转发**，每条链接一个节点（标题 + 公众号 + 摘要 + 原文链接 + 正文封面一张），转发不可用时降级为 ≤1500 字文本，绝不逐条刷屏。只识别 `mp.weixin.qq.com`，GitHub 等其它链接不参与攒批。
 
 ## 文件结构
 
@@ -40,7 +40,7 @@ https://mp.weixin.qq.com/s/-oL9KwQaOKgFPADxaPgFTQ
 
 ```
 📰 标题
-📖 公众号名（抓不到则不显示该行）
+📖 公众号名 | 作者（有独立作者时展示；无作者或与公众号同名只显示公众号名，抓不到则不显示该行）
 核心内容总结（50~200 字；早报/新闻汇总类为前 5 条新闻标题 + "共 X 条"）
 🔗 原文链接
 [封面图]（普通文章只发 og:image 封面；cgiDataNew 图文形态发送全部正文图片；send_cover 可关）
@@ -70,12 +70,14 @@ https://mp.weixin.qq.com/s/-oL9KwQaOKgFPADxaPgFTQ
 | group_only | 仅群聊生效 | false |
 | cache_ttl | 总结结果缓存秒数 | 604800（7 天） |
 | max_content_chars | 送入 LLM 的正文最大字数 | 10000 |
-| llm_timeout | LLM 超时秒数 | 60 |
+| llm_timeout | 单篇 LLM 超时基准秒数（整批按 单篇 × 篇数 自适应） | 60 |
 | max_articles | 单条消息最多处理链接数 | 5 |
 | summary_min_chars | LLM 总结的最少字数 | 50 |
 | summary_max_chars | LLM 总结的最多字数 | 200 |
 | batch_window | 收到最后一条链接起算的防抖等待窗口（秒），0 不攒批 | 60 |
-| batch_threshold | 攒批触发与合并转发门槛（条，设为 1 即每条均合并转发） | 3 |
+| batch_max_count | 单批最多攒几篇立即发送（0 不限，仅等窗口到期） | 10 |
+| batch_per_group | 群聊内所有人共用攒批窗口（关则按群+发送人分别攒批） | true |
+| forward_min_count | 汇总篇数 ≥ 该值时走合并转发（1 即单篇也合并转发） | 1 |
 | merge_forward | 达门槛时是否合成一条合并转发投递 | true |
 | forward_sender_name | 合并转发节点昵称（留空用机器人昵称） | 空 |
 | ua | 抓取 User-Agent（勿改回非浏览器 UA） | Chrome 126 UA |

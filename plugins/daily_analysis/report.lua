@@ -20,8 +20,8 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         local list = jn.config.get("sections")
         if type(list) ~= "table" or #list == 0 then
             list = {
-                "overview||1", "top||1", "topics||-1", "quotes||-1", "titles||6",
-                "critique||4", "projects||20", "ai_monitor||20", "news||70", "stats||1",
+                "overview||1", "top||1", "topics||8", "quotes||6", "titles||5",
+                "critique||4", "projects||15", "ai_monitor||15", "news||50", "stats||1",
             }
         end
         local out = {}
@@ -431,10 +431,11 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                     model_name, dur_sec, stats.total_chars or 0, est_tokens)
             elseif s.key == "topics" and type(analysis_data.topics) == "table" then
                 local function strip_media_tags(str)
-                    return (tostring(str or ""):gsub("%[图#%d+%]", "该图片"):gsub("%[转发#%d+%]", "该聊天记录"))
+                    local txt = common.strip_wm(tostring(str or ""))
+                    return (txt:gsub("%[图#%d+[^%]]*%]", "该图片"):gsub("%[转发#%d+[^%]]*%]", "该聊天记录"))
                 end
                 for idx, t in ipairs(analysis_data.topics) do
-                    local part = (t.participants and t.participants ~= "") and ("参与者: " .. t.participants .. "\n") or ""
+                    local part = (t.participants and t.participants ~= "") and ("参与者: " .. common.strip_wm(t.participants) .. "\n") or ""
                     items[#items + 1] = string.format("【%d】%s\n%s%s", idx, strip_media_tags(t.title or "核心话题"), part, strip_media_tags(t.summary or ""))
                 end
             elseif s.key == "quotes" and type(analysis_data.golden_quotes) == "table" then
@@ -442,40 +443,61 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                 for _, q in ipairs(analysis_data.golden_quotes) do
                     local content = common.clean_quote_text(q.content)
                     local ref_ids = (type(q.msg_ids) == "table" and #q.msg_ids > 0) and q.msg_ids or q.msg_id
-                    local src = sources.quote_source_text(chat_messages or messages, ref_ids)
-                    if src and #src > #content and #src >= 4 then content = src end
+                    local src = sources.quote_source_text(chat_messages or messages, ref_ids, q.sender)
+                    if src and #src > #content and #src >= 4 then
+                        content = common.clean_quote_text(src)
+                    end
                     local dedup = content:gsub("%s+", "")
                     if #content >= 4 and not seen[dedup] then
                         seen[dedup] = true
                         n = n + 1
-                        local rtxt = tostring(q.reason or ""):gsub("%[图#%d+%]", "该图片"):gsub("%[转发#%d+%]", "该聊天记录")
+                        local rtxt = common.strip_wm(tostring(q.reason or ""))
+                            :gsub("%[图#%d+[^%]]*%]", "该图片")
+                            :gsub("%[转发#%d+[^%]]*%]", "该聊天记录")
                         local reason = (rtxt ~= "") and ("\n💡 甄选理由: " .. rtxt) or ""
-                        items[#items + 1] = string.format("📜 金句 #%d · %s:\n「\n%s\n」%s", n, q.sender or "群友", content, reason)
+                        local sender_txt = common.strip_wm(tostring(q.sender or "群友"))
+                        items[#items + 1] = string.format("📜 金句 #%d · %s:\n「\n%s\n」%s", n, sender_txt, content, reason)
                     end
                 end
             elseif s.key == "titles" and type(analysis_data.user_titles) == "table" then
+                local function strip_media_tags(str)
+                    local txt = common.strip_wm(tostring(str or ""))
+                    return (txt:gsub("%[图#%d+[^%]]*%]", "该图片"):gsub("%[转发#%d+[^%]]*%]", "该聊天记录"))
+                end
                 for _, u in ipairs(analysis_data.user_titles) do
                     items[#items + 1] = string.format("🎖️ %s —— 获封「%s」\n点评: %s",
-                        u.user or "群友", u.title or "活跃群友", u.description or "表现优异")
+                        common.strip_wm(u.user or "群友"),
+                        strip_media_tags(u.title or "活跃群友"),
+                        strip_media_tags(u.description or "表现优异"))
                 end
             elseif s.key == "critique" and type(analysis_data.critique) == "table" then
+                local function strip_media_tags(str)
+                    local txt = common.strip_wm(tostring(str or ""))
+                    return (txt:gsub("%[图#%d+[^%]]*%]", "该图片"):gsub("%[转发#%d+[^%]]*%]", "该聊天记录"))
+                end
                 local crit = analysis_data.critique
                 if type(crit.dimensions) == "table" then
                     for _, d in ipairs(crit.dimensions) do
                         local pct = d.percentage and (tostring(d.percentage) .. "%") or ""
-                        items[#items + 1] = string.format("▪ %s [%s]\n%s", d.name or "维度", pct, d.comment or "")
+                        items[#items + 1] = string.format("▪ %s [%s]\n%s",
+                            strip_media_tags(d.name or "维度"), pct, strip_media_tags(d.comment or ""))
                     end
                 end
                 if crit.overall_summary and crit.overall_summary ~= "" then
-                    items[#items + 1] = "🎯 终极表现总评:\n" .. crit.overall_summary
+                    items[#items + 1] = "🎯 终极表现总评:\n" .. strip_media_tags(crit.overall_summary)
                 end
             elseif s.key == "projects" then
+                local proj_imgs_on = common.da_bool("send_project_images", false)
+                local seen_proj = {}
                 for _, p in ipairs(projects) do
-                    if not p.invalid then
+                    local pkey = common.strip_wm(tostring(p.key or p.name or "")):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+                    if not p.invalid and (pkey == "" or not seen_proj[pkey]) then
+                        if pkey ~= "" then seen_proj[pkey] = true end
+                        local pimgs = (proj_imgs_on and type(p.images) == "table" and #p.images > 0) and p.images or nil
                         if p.text and p.text ~= "" then
-                            items[#items + 1] = { text = p.text, images = p.images }
+                            items[#items + 1] = { text = common.strip_wm(p.text), images = pimgs }
                         else
-                            local lines = { "📦 " .. p.name }
+                            local lines = { "📦 " .. common.strip_wm(p.name) }
                             if p.ri then
                                 local tline = (p.ri.title and p.ri.title ~= "" and p.ri.title)
                                     or (p.ri.desc_cn and p.ri.desc_cn ~= "" and p.ri.desc_cn) or ""
@@ -491,7 +513,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                                 lines[#lines + 1] = p.summary
                             end
                             lines[#lines + 1] = p.url
-                            items[#items + 1] = { text = table.concat(lines, "\n"), images = p.images }
+                            items[#items + 1] = { text = table.concat(lines, "\n"), images = pimgs }
                         end
                     end
                 end
@@ -620,58 +642,11 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return jn.onebot11.send_private_msg(target_id, payload)
     end
 
-    local function schedule_send_pump()
-        if send_pump_scheduled or #send_queue == 0 then return end
-        local interval = get_send_interval()
-        local elapsed = os.time() - last_send_at
-        if interval <= 0 or last_send_at == 0 or elapsed >= interval then
-            M.pump_send_queue()
-            return
+    local function prepend_tasks(tasks, at_idx)
+        local base = at_idx or 1
+        for i = 1, #tasks do
+            table.insert(send_queue, base + i - 1, tasks[i])
         end
-        if jn.timer and jn.timer.after then
-            send_pump_scheduled = true
-            jn.timer.after(math.max(1, interval - elapsed), { action = "report_send_pump" })
-        else
-            while #send_queue > 0 do
-                local task = table.remove(send_queue, 1)
-                send_onebot_msg_raw(task.target_type, task.target_id, task.payload)
-                last_send_at = os.time()
-            end
-        end
-    end
-
-    function M.pump_send_queue()
-        send_pump_scheduled = false
-        if #send_queue == 0 then return end
-        local interval = get_send_interval()
-        local elapsed = os.time() - last_send_at
-        if interval > 0 and last_send_at > 0 and elapsed < interval then
-            schedule_send_pump()
-            return
-        end
-        local task = table.remove(send_queue, 1)
-        send_onebot_msg_raw(task.target_type, task.target_id, task.payload)
-        last_send_at = os.time()
-        if #send_queue > 0 then
-            schedule_send_pump()
-        end
-    end
-
-    local function send_onebot_msg(target_type, target_id, payload)
-        local interval = get_send_interval()
-        local elapsed = os.time() - last_send_at
-        if #send_queue == 0 and (interval <= 0 or last_send_at == 0 or elapsed >= interval) then
-            local res, err = send_onebot_msg_raw(target_type, target_id, payload)
-            last_send_at = os.time()
-            return res, err
-        end
-        send_queue[#send_queue + 1] = {
-            target_type = target_type,
-            target_id = target_id,
-            payload = payload,
-        }
-        schedule_send_pump()
-        return true, nil
     end
 
     local function send_onebot_forward_sync(target_type, target_id, nodes)
@@ -707,9 +682,9 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return out
     end
 
-    local function send_nodes_as_text(target_type, target_id, nodes)
+    local function nodes_to_text_parts(nodes)
         local parts = {}
-        for _, n in ipairs(nodes) do
+        for _, n in ipairs(nodes or {}) do
             local c = n.content
             if type(c) == "string" and c ~= "" then
                 parts[#parts + 1] = c
@@ -722,9 +697,462 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                 end
             end
         end
+        return parts
+    end
+
+    local function queue_text_chunks(target_type, target_id, parts, send_first_now)
         local chunks = chunk_text(table.concat(parts, "\n\n"), 1500)
-        for _, c in ipairs(chunks) do send_onebot_msg(target_type, target_id, c) end
-        return #chunks
+        if #chunks == 0 then return 0, 0 end
+        local start_i, sent_now = 1, 0
+        if send_first_now then
+            local _, err = send_onebot_msg_raw(target_type, target_id, chunks[1])
+            last_send_at = os.time()
+            if err == nil then sent_now = 1 end
+            start_i = 2
+        end
+        local rem = {}
+        for i = start_i, #chunks do
+            rem[#rem + 1] = {
+                kind = "text",
+                target_type = target_type,
+                target_id = target_id,
+                payload = chunks[i],
+            }
+        end
+        if #rem > 0 then
+            prepend_tasks(rem, 1)
+        end
+        return sent_now + #rem, #rem
+    end
+
+    local function build_forward_nodes(secs, uin, name)
+        local nodes = {}
+        local function push(c)
+            nodes[#nodes + 1] = { user_id = uin, nickname = name, content = c }
+        end
+        for _, s in ipairs(secs or {}) do
+            if #(s.items or {}) == 1 then
+                local it = s.items[1]
+                push(node_payload(s.title .. "\n" .. item_text(it), item_images(it)))
+            elseif #(s.items or {}) > 1 then
+                push(s.title)
+                for _, item in ipairs(s.items) do
+                    push(node_payload(item_text(item), item_images(item)))
+                end
+            end
+        end
+        return nodes
+    end
+
+    local function nodes_have_images(nodes)
+        for _, n in ipairs(nodes or {}) do
+            if type(n.content) == "table" then
+                for _, seg in ipairs(n.content) do
+                    if type(seg) == "table" and seg.type == "image" then return true end
+                end
+            end
+        end
+        return false
+    end
+
+    local function is_fatal_forward_err(ferr)
+        local e = tostring(ferr or "")
+        return e == "no_forward_api" or e:find("no active connection", 1, true) ~= nil
+    end
+
+    local function try_forward_batch(target_type, target_id, secs, uin, name, label)
+        local nodes = build_forward_nodes(secs, uin, name)
+        if #nodes == 0 then return false, "empty_nodes" end
+        local _, ferr = send_onebot_forward_sync(target_type, target_id, nodes)
+        if ferr == nil then return true, nil end
+
+        if nodes_have_images(nodes) then
+            local text_nodes = nodes_text_only(nodes, uin, name)
+            if #text_nodes > 0 then
+                local _, ferr2 = send_onebot_forward_sync(target_type, target_id, text_nodes)
+                if ferr2 == nil then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. label .. "合并转发带图失败，已降级为纯文本合并转发（不外层补图）: " .. tostring(ferr))
+                    return true, nil
+                end
+                ferr = ferr2
+            end
+        end
+        return false, ferr
+    end
+
+    local function estimate_sec_bytes(sec)
+        local bytes = #(sec.title or "") + 64
+        for _, it in ipairs(sec.items or {}) do
+            bytes = bytes + #item_text(it) + 64
+        end
+        return bytes
+    end
+
+    local function slice_section(sec, s_idx, e_idx)
+        local sub = {}
+        local total = #(sec.items or {})
+        local last_idx = math.min(e_idx, total)
+        for i = s_idx, last_idx do
+            sub[#sub + 1] = sec.items[i]
+        end
+        local title = sec.title
+        if s_idx > 1 or last_idx < total then
+            if s_idx == last_idx then
+                title = string.format("%s (%d/%d)", tostring(sec.title or ""), s_idx, total)
+            else
+                title = string.format("%s (%d-%d/%d)", tostring(sec.title or ""), s_idx, last_idx, total)
+            end
+        end
+        return { key = sec.key, title = title, items = sub }
+    end
+
+    local function pick_slice_end(sec, start_idx, max_bytes, max_nodes)
+        local items = sec.items or {}
+        local total = #items
+        if start_idx >= total then return total end
+        if not max_bytes and not max_nodes then return total end
+
+        local budget = max_bytes and math.max(1, max_bytes) or math.huge
+        local node_lim = max_nodes and math.max(2, max_nodes) or math.huge
+        local cur_bytes = #(sec.title or "") + 64
+        local cur_nodes = 1
+        local chosen = start_idx
+        for i = start_idx, total do
+            local ib = #item_text(items[i]) + 64
+            local next_b = cur_bytes + ib
+            local next_n = cur_nodes + 1
+            if i > start_idx and (next_b > budget or next_n > node_lim) then
+                break
+            end
+            cur_bytes = next_b
+            cur_nodes = next_n
+            chosen = i
+        end
+        return chosen
+    end
+
+    local execute_task
+
+    local function execute_forward_slice(task)
+        local sec = task.sec
+        local total = #(sec.items or {})
+        if total == 0 then return true, 0 end
+        local s = math.max(1, task.start_idx or 1)
+        local e = math.min(total, task.end_idx or total)
+        local max_bytes = task.max_bytes
+        local max_nodes = task.max_nodes
+        local ok_bytes = task.ok_bytes
+        local ok_nodes = task.ok_nodes
+
+        while true do
+            local sub_sec = slice_section(sec, s, e)
+            local ok, ferr = try_forward_batch(task.target_type, task.target_id, { sub_sec }, task.uin, task.name, sub_sec.title)
+            if ok then
+                local cur_bytes = estimate_sec_bytes(sub_sec)
+                local cur_nodes = #build_forward_nodes({ sub_sec }, task.uin, task.name)
+                ok_bytes = math.max(ok_bytes or 0, cur_bytes)
+                ok_nodes = math.max(ok_nodes or 0, cur_nodes)
+                if e < total then
+                    local next_s = e + 1
+                    local target_bytes = max_bytes and math.min(max_bytes - 1, math.max(ok_bytes, math.floor(max_bytes * 0.75))) or nil
+                    local target_nodes = max_nodes and math.min(max_nodes - 1, math.max(ok_nodes, math.floor(max_nodes * 0.8))) or nil
+                    local next_e = pick_slice_end(sec, next_s, target_bytes, target_nodes)
+                    prepend_tasks({ {
+                        kind = "forward_slice",
+                        target_type = task.target_type,
+                        target_id = task.target_id,
+                        sec = sec,
+                        start_idx = next_s,
+                        end_idx = next_e,
+                        uin = task.uin,
+                        name = task.name,
+                        max_bytes = max_bytes,
+                        max_nodes = max_nodes,
+                        ok_bytes = ok_bytes,
+                        ok_nodes = ok_nodes,
+                    } }, 1)
+                end
+                return true, 1
+            end
+
+            if is_fatal_forward_err(ferr) then
+                local remain_sec = slice_section(sec, s, total)
+                jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. tostring(sec.title) .. " 合并转发遇到连接/接口错误，改用合并文本: " .. tostring(ferr))
+                local nodes = build_forward_nodes({ remain_sec }, task.uin, task.name)
+                local cnt = queue_text_chunks(task.target_type, task.target_id, nodes_to_text_parts(nodes), true)
+                return cnt > 0, cnt
+            end
+
+            local failed_bytes = estimate_sec_bytes(sub_sec)
+            local failed_nodes = #build_forward_nodes({ sub_sec }, task.uin, task.name)
+            if e > s then
+                max_bytes = max_bytes and math.min(max_bytes, failed_bytes) or failed_bytes
+                max_nodes = max_nodes and math.min(max_nodes, failed_nodes) or failed_nodes
+                local mid = s + math.floor((e - s) / 2)
+                jn.log.warn(string.format("[%s] 板块「%s」(%d-%d/%d) 合并转发失败(%s)，拆分为先发第 %d-%d 条，其余从第 %d 条续发",
+                    common.PLUGIN_NAME, tostring(sec.key or sec.title), s, e, total, tostring(ferr), s, mid, mid + 1))
+                e = mid
+            else
+                jn.log.warn(string.format("[%s] 板块「%s」单条 (%d/%d) 合并转发仍失败，该条降级纯文本: %s",
+                    common.PLUGIN_NAME, tostring(sec.key or sec.title), s, total, tostring(ferr)))
+                local nodes = build_forward_nodes({ sub_sec }, task.uin, task.name)
+                local cnt, extra_q = queue_text_chunks(task.target_type, task.target_id, nodes_to_text_parts(nodes), true)
+                if s < total then
+                    local next_s = s + 1
+                    local target_bytes = task.max_bytes and math.max(ok_bytes or 0, math.floor(task.max_bytes * 0.75)) or nil
+                    local target_nodes = task.max_nodes and math.max(ok_nodes or 0, math.floor(task.max_nodes * 0.8)) or nil
+                    local next_e = pick_slice_end(sec, next_s, target_bytes, target_nodes)
+                    prepend_tasks({ {
+                        kind = "forward_slice",
+                        target_type = task.target_type,
+                        target_id = task.target_id,
+                        sec = sec,
+                        start_idx = next_s,
+                        end_idx = next_e,
+                        uin = task.uin,
+                        name = task.name,
+                        max_bytes = task.max_bytes,
+                        max_nodes = task.max_nodes,
+                        ok_bytes = ok_bytes,
+                        ok_nodes = ok_nodes,
+                    } }, extra_q + 1)
+                end
+                return cnt > 0, cnt
+            end
+        end
+    end
+
+    local function execute_forward_batch(task)
+        local secs = task.secs or {}
+        if #secs == 0 then return true, 0 end
+        local ok, ferr = try_forward_batch(task.target_type, task.target_id, secs, task.uin, task.name, task.label or "分段日报")
+        if ok then return true, 1 end
+
+        if is_fatal_forward_err(ferr) then
+            jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. tostring(task.label or "分段日报") .. " 合并转发遇到连接/接口错误，改用合并文本: " .. tostring(ferr))
+            local nodes = build_forward_nodes(secs, task.uin, task.name)
+            local cnt = queue_text_chunks(task.target_type, task.target_id, nodes_to_text_parts(nodes), true)
+            return cnt > 0, cnt
+        end
+
+        if #secs > 1 then
+            jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. tostring(task.label or "分段日报") .. " 合并转发失败(" .. tostring(ferr) .. ")，继续按板块拆卡转发")
+            local sub_tasks = {}
+            local start_idx = 1
+            if #secs > 2 and secs[1].key == "overview" and secs[2].key == "top" then
+                sub_tasks[#sub_tasks + 1] = {
+                    kind = "forward_batch",
+                    target_type = task.target_type,
+                    target_id = task.target_id,
+                    secs = { secs[1], secs[2] },
+                    uin = task.uin,
+                    name = task.name,
+                    label = "概况与主力军",
+                }
+                start_idx = 3
+            end
+            for i = start_idx, #secs do
+                local s = secs[i]
+                sub_tasks[#sub_tasks + 1] = {
+                    kind = "forward_batch",
+                    target_type = task.target_type,
+                    target_id = task.target_id,
+                    secs = { s },
+                    uin = task.uin,
+                    name = task.name,
+                    label = tostring(s.title or s.key),
+                }
+            end
+            local prev_len = #send_queue
+            local first_ok, first_cnt = execute_task(sub_tasks[1])
+            if #sub_tasks > 1 then
+                local rest = {}
+                for i = 2, #sub_tasks do rest[#rest + 1] = sub_tasks[i] end
+                local insert_at = (#send_queue - prev_len) + 1
+                prepend_tasks(rest, insert_at)
+            end
+            return first_ok, first_cnt
+        end
+
+        local single = secs[1]
+        return execute_forward_slice({
+            kind = "forward_slice",
+            target_type = task.target_type,
+            target_id = task.target_id,
+            sec = single,
+            start_idx = 1,
+            end_idx = #(single.items or {}),
+            uin = task.uin,
+            name = task.name,
+        })
+    end
+
+    execute_task = function(task)
+        if task.kind == "forward_batch" then
+            return execute_forward_batch(task)
+        elseif task.kind == "forward_slice" then
+            return execute_forward_slice(task)
+        end
+        local _, err = send_onebot_msg_raw(task.target_type, task.target_id, task.payload)
+        last_send_at = os.time()
+        return err == nil, (err == nil and 1 or 0)
+    end
+
+    local function drain_send_queue_sync()
+        local extra = 0
+        while #send_queue > 0 do
+            local task = table.remove(send_queue, 1)
+            local _, cnt = execute_task(task)
+            extra = extra + (cnt or 0)
+        end
+        return extra
+    end
+
+    local function schedule_send_pump()
+        if send_pump_scheduled or #send_queue == 0 then return 0 end
+        local interval = get_send_interval()
+        local elapsed = os.time() - last_send_at
+        if interval <= 0 or last_send_at == 0 or elapsed >= interval then
+            return M.pump_send_queue()
+        end
+        if jn.timer and jn.timer.after then
+            send_pump_scheduled = true
+            jn.timer.after(math.max(1, interval - elapsed), { action = "report_send_pump" })
+            return 0
+        else
+            return drain_send_queue_sync()
+        end
+    end
+
+    function M.pump_send_queue()
+        send_pump_scheduled = false
+        if #send_queue == 0 then return 0 end
+        local interval = get_send_interval()
+        local elapsed = os.time() - last_send_at
+        if interval > 0 and last_send_at > 0 and elapsed < interval then
+            schedule_send_pump()
+            return 0
+        end
+        if interval <= 0 or not (jn.timer and jn.timer.after) then
+            return drain_send_queue_sync()
+        end
+        local task = table.remove(send_queue, 1)
+        local _, cnt = execute_task(task)
+        if #send_queue > 0 then
+            schedule_send_pump()
+        end
+        return cnt or 0
+    end
+
+    local function send_onebot_msg(target_type, target_id, payload)
+        local interval = get_send_interval()
+        local elapsed = os.time() - last_send_at
+        if #send_queue == 0 and (interval <= 0 or last_send_at == 0 or elapsed >= interval) then
+            local res, err = send_onebot_msg_raw(target_type, target_id, payload)
+            last_send_at = os.time()
+            return res, err
+        end
+        send_queue[#send_queue + 1] = {
+            kind = "text",
+            target_type = target_type,
+            target_id = target_id,
+            payload = payload,
+        }
+        schedule_send_pump()
+        return true, nil
+    end
+
+    local function filter_sections(secs, pred)
+        local out = {}
+        for _, s in ipairs(secs or {}) do
+            if pred(s) then out[#out + 1] = s end
+        end
+        return out
+    end
+
+    local PERIPHERAL_KEYS = { projects = true, ai_monitor = true, news = true }
+    local PERSONA_KEYS = { titles = true, critique = true }
+
+    local function build_category_batches(sections, target_type, target_id, uin, name)
+        local stats_secs = filter_sections(sections, function(s) return s.key == "stats" end)
+        local body_secs = filter_sections(sections, function(s) return s.key ~= "stats" end)
+        local head_secs = filter_sections(body_secs, function(s) return s.key == "overview" or s.key == "top" end)
+        local topic_secs = filter_sections(body_secs, function(s) return s.key == "topics" end)
+        local quote_secs = filter_sections(body_secs, function(s) return s.key == "quotes" end)
+        local persona_secs = filter_sections(body_secs, function(s) return PERSONA_KEYS[s.key] end)
+        local peripheral_secs = filter_sections(body_secs, function(s) return PERIPHERAL_KEYS[s.key] end)
+        local other_secs = filter_sections(body_secs, function(s)
+            return s.key ~= "overview" and s.key ~= "top" and s.key ~= "topics" and s.key ~= "quotes"
+                and not PERSONA_KEYS[s.key] and not PERIPHERAL_KEYS[s.key]
+        end)
+
+        local batches = {}
+        local function push_batch(secs, label)
+            if #secs == 0 then return end
+            batches[#batches + 1] = {
+                kind = "forward_batch",
+                target_type = target_type,
+                target_id = target_id,
+                secs = secs,
+                uin = uin,
+                name = name,
+                label = label,
+            }
+        end
+
+        if #head_secs > 0 or #topic_secs > 0 then
+            local combined = {}
+            for _, s in ipairs(head_secs) do combined[#combined + 1] = s end
+            for _, s in ipairs(topic_secs) do combined[#combined + 1] = s end
+            local lbl = (#head_secs > 0 and #topic_secs > 0) and "概况与核心话题"
+                or (#topic_secs > 0 and "今日核心话题" or "群聊概况")
+            push_batch(combined, lbl)
+        end
+        if #quote_secs > 0 then
+            push_batch(quote_secs, "群圣经/高光发言")
+        end
+        for _, s in ipairs(other_secs) do
+            push_batch({ s }, tostring(s.title or s.key))
+        end
+        if #persona_secs > 0 then
+            push_batch(persona_secs, "群友头衔与人设点评")
+        end
+        if #peripheral_secs > 0 then
+            push_batch(peripheral_secs, "项目/AI监控/新闻")
+        end
+        if #stats_secs > 0 then
+            if #batches > 0 and #persona_secs > 0 and #peripheral_secs == 0 then
+                batches[#batches].secs[#batches[#batches].secs + 1] = stats_secs[1]
+            elseif #batches > 0 and #peripheral_secs > 0 then
+                batches[#batches].secs[#batches[#batches].secs + 1] = stats_secs[1]
+            else
+                push_batch(stats_secs, "分析统计")
+            end
+        end
+        return batches
+    end
+
+    local function enqueue_and_dispatch(head_sent, pending_tasks)
+        local queued_initial = #pending_tasks
+        for _, t in ipairs(pending_tasks) do
+            send_queue[#send_queue + 1] = t
+        end
+        local synced = schedule_send_pump()
+        if send_pump_scheduled then
+            return head_sent + queued_initial
+        end
+        return head_sent + synced
+    end
+
+    local function dispatch_text_fallback_now(target_type, target_id, secs, uin, name)
+        local nodes = build_forward_nodes(secs, uin, name)
+        local total, extra_q = queue_text_chunks(target_type, target_id, nodes_to_text_parts(nodes), true)
+        local sent_now = total - extra_q
+        local synced = schedule_send_pump()
+        if send_pump_scheduled then
+            return total
+        end
+        return sent_now + synced
     end
 
     function M.send_report(sections, target_type, target_id)
@@ -743,45 +1171,91 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             end
             local uin = get_bot_uin()
             if uin <= 0 then uin = 1772023368 end
-            local nodes = {}
-            local function push(c)
-                nodes[#nodes + 1] = { user_id = uin, nickname = name, content = c }
-            end
-            for _, s in ipairs(sections) do
-                if #s.items == 1 then
-                    local it = s.items[1]
-                    push(node_payload(s.title .. "\n" .. item_text(it), item_images(it)))
-                else
-                    push(s.title)
-                    for _, item in ipairs(s.items) do
-                        push(node_payload(item_text(item), item_images(item)))
-                    end
-                end
-            end
-            local _, ferr = send_onebot_forward_sync(target_type, target_id, nodes)
-            if ferr == nil then return 1, #nodes end
+            local total_nodes = #build_forward_nodes(sections, uin, name)
 
-            local text_nodes = nodes_text_only(nodes, uin, name)
-            local _, ferr2 = send_onebot_forward_sync(target_type, target_id, text_nodes)
-            if ferr2 == nil then
-                jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发带图失败，已改纯文本转发并单独补图: " .. tostring(ferr))
-                local imgs = {}
-                for _, s in ipairs(sections) do
-                    for _, item in ipairs(s.items) do
-                        for _, u in ipairs(item_images(item) or {}) do imgs[#imgs + 1] = u end
-                    end
-                end
-                for i = 1, #imgs, 4 do
-                    local segs = {}
-                    for k = i, math.min(i + 3, #imgs) do
-                        segs[#segs + 1] = { type = "image", data = { file = imgs[k] } }
-                    end
-                    send_onebot_msg(target_type, target_id, segs)
-                end
-                return 1, #text_nodes
+            -- 0 级：先试整包一次发出
+            local ok0, ferr0 = try_forward_batch(target_type, target_id, sections, uin, name, "整份日报")
+            if ok0 then return 1, total_nodes end
+            if is_fatal_forward_err(ferr0) then
+                jn.log.warn("[" .. common.PLUGIN_NAME .. "] 整包合并转发失败(" .. tostring(ferr0) .. ")，改用合并文本")
+                return dispatch_text_fallback_now(target_type, target_id, sections, uin, name), total_nodes
             end
-            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 合并转发失败，改用合并文本: " .. tostring(ferr))
-            return send_nodes_as_text(target_type, target_id, nodes), #nodes
+
+            local news_secs = filter_sections(sections, function(s) return s.key == "news" end)
+            local non_news = filter_sections(sections, function(s) return s.key ~= "news" end)
+            local peripheral = filter_sections(sections, function(s) return PERIPHERAL_KEYS[s.key] end)
+            local has_proj_or_mon = false
+            for _, s in ipairs(peripheral) do
+                if s.key == "projects" or s.key == "ai_monitor" then has_proj_or_mon = true; break end
+            end
+            local chat_all = filter_sections(sections, function(s) return not PERIPHERAL_KEYS[s.key] end)
+            local persona_secs = filter_sections(sections, function(s) return PERSONA_KEYS[s.key] end)
+            local core_talk = filter_sections(sections, function(s) return not PERIPHERAL_KEYS[s.key] and not PERSONA_KEYS[s.key] end)
+
+            -- 第一级分类拆：先分离「今日新闻」
+            if #news_secs > 0 and #non_news > 0 then
+                local ok_main, ferr_main = try_forward_batch(target_type, target_id, non_news, uin, name, "主报告(分离新闻)")
+                if ok_main then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 整包合并转发失败(" .. tostring(ferr0) .. ")，已触发一级分类拆分：主报告与今日新闻分卡转发")
+                    return enqueue_and_dispatch(1, { {
+                        kind = "forward_batch", target_type = target_type, target_id = target_id,
+                        secs = news_secs, uin = uin, name = name, label = "今日新闻",
+                    } }), total_nodes
+                end
+                ferr0 = ferr_main
+            end
+
+            -- 第二级分类拆：分离「开源项目 / AI 重置监控 / 新闻」
+            if has_proj_or_mon and #chat_all > 0 then
+                local ok_chat, ferr_chat = try_forward_batch(target_type, target_id, chat_all, uin, name, "核心+人设点评(分离项目/重置/新闻)")
+                if ok_chat then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 触发二级分类拆分（群聊分析 vs 项目/重置/新闻）: " .. tostring(ferr0))
+                    return enqueue_and_dispatch(1, { {
+                        kind = "forward_batch", target_type = target_type, target_id = target_id,
+                        secs = peripheral, uin = uin, name = name, label = "开源项目/AI监控/新闻",
+                    } }), total_nodes
+                end
+                ferr0 = ferr_chat
+            end
+
+            -- 第三级分类拆：分离「群友头衔(人设) / 质量点评」
+            if #persona_secs > 0 and #core_talk > 0 then
+                local ok_core, ferr_core = try_forward_batch(target_type, target_id, core_talk, uin, name, "核心讨论(分离头衔/点评)")
+                if ok_core then
+                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 触发三级分类拆分（核心讨论 vs 人设头衔/点评/扩展）: " .. tostring(ferr0))
+                    local tail = { {
+                        kind = "forward_batch", target_type = target_type, target_id = target_id,
+                        secs = persona_secs, uin = uin, name = name, label = "群友头衔与人设点评",
+                    } }
+                    if #peripheral > 0 then
+                        tail[#tail + 1] = {
+                            kind = "forward_batch", target_type = target_type, target_id = target_id,
+                            secs = peripheral, uin = uin, name = name, label = "开源项目/AI监控/新闻",
+                        }
+                    end
+                    return enqueue_and_dispatch(1, tail), total_nodes
+                end
+                ferr0 = ferr_core
+            end
+
+            -- 第四级（分类细拆 + 话题/金句等按条数自大而小续拆）
+            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 触发四级细粒度拆卡合并转发（按分类拆 + 超长板块按条数续拆）: " .. tostring(ferr0))
+            local batches = build_category_batches(sections, target_type, target_id, uin, name)
+            if #batches == 0 then
+                return dispatch_text_fallback_now(target_type, target_id, sections, uin, name), total_nodes
+            end
+            local first_batch = table.remove(batches, 1)
+            local prev_len = #send_queue
+            local _, first_cnt = execute_task(first_batch)
+            if #batches > 0 then
+                local insert_at = (#send_queue - prev_len) + 1
+                prepend_tasks(batches, insert_at)
+            end
+            local synced = schedule_send_pump()
+            if send_pump_scheduled then
+                return (first_cnt or 0) + math.max(0, #send_queue - prev_len), total_nodes
+            end
+            return (first_cnt or 0) + synced, total_nodes
         end
 
         local count = 0

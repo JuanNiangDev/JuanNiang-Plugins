@@ -884,6 +884,7 @@ return function(jn, common)
                     raw_text = text,
                     announced_ts = ts,
                     preverified_structured = true,
+                    is_curated_reset = true,
                 }
             end
             push_agy(d.latest_reset, nil, false)
@@ -1215,6 +1216,7 @@ return function(jn, common)
                         raw_text = combined,
                         announced_ts = it.ts,
                         needs_x_lookup = (xid ~= nil),
+                        is_curated_reset = true,
                     }
                 end
             elseif src.kind == "whenaireset_rss" then
@@ -1234,6 +1236,7 @@ return function(jn, common)
                         raw_text = it.title .. "\n" .. it.desc,
                         announced_ts = it.ts,
                         preverified_structured = true,
+                        is_curated_reset = true,
                     }
                 end
             elseif src.kind == "status_rss" or src.kind == "deepseek_official_rss" then

@@ -1,0 +1,11 @@
+name: "group-relay"
+version: "1.2.0"
+author: "excniesNIED"
+description: "跨群插件出站消息合并转发：支持按源群、多插件类型/回复形态到多目标群的复杂路由规则，默认 1 小时固定窗口同桶攒批合并转发，并在窗口期内自动剔除已撤回消息"
+entry: "main.lua"
+permissions:
+  - onebot11
+  - timer
+  - cache
+system: false
+enabled: true

@@ -1,57 +1,86 @@
 # ====================================================================
-# repo-intro 插件配置
-# ====================================================================
-# 每个配置项由 key / type / label / description / default 声明。
-# type 支持三种：
-#   bool   → Web 面板开关
-#   string → Web 面板单行输入框
-#   list   → Web 面板可增删的多项输入框
-# value 为用户当前生效值（缺省时回退 default）。插件通过
-# jn.config.get("key") / jn.config.all() 读取。
-# 数字类配置用 string 类型，插件内 tonumber 读取。
+# repo-intro 代码仓库介绍插件配置（已与 model-summary 拆分为双插件）
 # ====================================================================
 
 configs:
   - key: enable_github
     type: bool
-    label: 启用 GitHub 仓库介绍
-    description: 发送 GitHub 仓库链接时自动整理并发布仓库信息
+    label: 启用 GitHub
+    description: 识别 github.com 仓库、Issue、PR、目录与代码链接
     default: true
 
-  - key: enable_huggingface
+  - key: enable_gitee
     type: bool
-    label: 启用 Hugging Face 介绍
-    description: 发送 Hugging Face 模型/数据集链接时自动整理并发布
+    label: 启用 Gitee
+    description: 识别 gitee.com 仓库、Issue、PR、目录与代码链接
     default: true
 
-  - key: enable_modelscope
+  - key: enable_gitcode
     type: bool
-    label: 启用 ModelScope 介绍
-    description: 发送 ModelScope 模型/数据集链接时自动整理并发布
+    label: 启用 GitCode
+    description: 识别 gitcode.com 仓库、Issue、PR、目录与代码链接
     default: true
 
-  - key: hf_mirror
+  - key: enable_atomgit
     type: bool
-    label: Hugging Face 走镜像站
-    description: 元数据与 README 请求走 hf-mirror.com（国内 huggingface.co 直连常不通）；有海外代理时可关闭本项并在下方填写 proxy 改走官方 huggingface.co
+    label: 启用 AtomGit
+    description: 识别 atomgit.com 仓库、Issue、PR、目录与代码链接
+    default: true
+
+  - key: gitlab_hosts
+    type: list
+    label: GitLab 域名列表（含自建）
+    description: 默认包含 gitlab.com，可追加企业/团队自建 GitLab 域名（如 git.company.com）
+    default:
+      - "gitlab.com"
+
+  - key: gitea_hosts
+    type: list
+    label: Gitea 域名列表（含 Codeberg 与自建）
+    description: 默认包含 codeberg.org，可追加自建 Gitea 实例域名
+    default:
+      - "codeberg.org"
+
+  - key: gitea_whitelist
+    type: list
+    label: Gitea 白名单指定（可选）
+    description: 留空则允许 gitea_hosts 下全量仓库；填写后仅匹配白名单，支持 host/owner/repo、owner/repo、owner/* 及 :issue/:pr/:tree/:blob 后缀
+    default: []
+
+  - key: enable_issue
+    type: bool
+    label: 开启 Issue 总结（含专属 T2I 卡）
+    description: 默认对所有已启用的代码平台开启
+    default: true
+
+  - key: enable_pr
+    type: bool
+    label: 开启 PR / MR 总结（含专属 T2I 卡）
+    description: 默认对所有已启用的代码平台开启
+    default: true
+
+  - key: enable_tree
+    type: bool
+    label: 开启目录（Tree）总结
+    description: 默认对所有已启用的代码平台开启，展示仓库卡并归纳目录结构
+    default: true
+
+  - key: enable_blob
+    type: bool
+    label: 开启代码文件（Blob）总结
+    description: 默认对所有已启用的代码平台开启，展示仓库卡并分析文件或高亮行范围
     default: true
 
   - key: proxy
     type: string
-    label: 海外平台代理（可选）
-    description: 请求 Hugging Face（及 GitHub 等海外平台）时使用的 HTTP/SOCKS 代理，如 socks5://172.27.0.1:20170；留空直连
+    label: HTTP 代理地址
+    description: 用于访问海外平台 API 的代理，例如 http://127.0.0.1:7890；留空直连
     default: ""
 
   - key: enable_summary
     type: bool
     label: 启用 LLM 总结
-    description: 用主程序 LLM 翻译描述并总结 README；关闭则只发仓库名与原文简介
-    default: true
-
-  - key: use_context_text
-    type: bool
-    label: 附带文本参与总结
-    description: 消息中除仓库链接外的说明文字（如推文、推荐语）一并交给 LLM 作为仓库补充信息；LLM 会自动忽略与仓库无关的闲聊噪声。关闭则只用 README 与元数据
+    description: 关闭则只展示官方元数据与简介，不调用 LLM
     default: true
 
   - key: reply_quote
@@ -69,97 +98,115 @@ configs:
   - key: cache_ttl
     type: string
     label: 结果缓存时长（秒）
-    description: 同一仓库的介绍结果缓存秒数，默认 604800（7 天）
+    description: 相同链接的总结缓存秒数，默认 604800（7 天）
     default: "604800"
 
-  - key: max_readme_chars
-    type: string
-    label: README 最大输入字数
-    description: 送入 LLM 的 README 最大字符数，默认 10000；GitHub 项目改用 github_readme_max_chars，Hugging Face / ModelScope 模型页改用 model_readme_max_chars
-    default: "10000"
   - key: github_readme_max_chars
     type: string
-    label: GitHub README 最大输入字数
-    description: GitHub 项目 README 送入 LLM 的最大字符数，默认 30000，避免架构/能力/用法章节被截断导致总结空泛
+    label: README 最大读取字符数
+    description: 送入 LLM 的 README 正文上限，默认 30000
     default: "30000"
-  - key: model_readme_max_chars
+
+  - key: max_code_chars
     type: string
-    label: 模型 README 最大输入字数
-    description: HF/MS 模型页送入 LLM 的 README 最大字符数，默认 30000，确保 benchmark 与架构章节不被截断
-    default: "30000"
+    label: 代码文件最大读取字符数
+    description: 代码单文件 / 行切片送入 LLM 的上限，默认 8000
+    default: "8000"
 
   - key: llm_timeout
     type: string
     label: LLM 超时（秒）
-    description: 调用主程序 LLM 的超时秒数，默认 60
+    description: 调用主程序 LLM 超时秒数，默认 60
     default: "60"
 
   - key: llm_min_interval
     type: string
-    label: LLM 最小调用间隔（秒）
-    description: 串行排队调用 LLM 的最小间隔秒数，默认 3；用于防止连续发多个链接触发频率限制
+    label: LLM 请求最小间隔（秒）
+    description: 连续请求之间至少间隔 N 秒，防并发限流
     default: "3"
 
   - key: llm_max_retries
     type: string
-    label: LLM 失败最大重试次数
-    description: LLM 报错或返回无效 JSON 时的退避重试次数（4s/8s/12s），默认 3
+    label: LLM 限流最大重试次数
+    description: 遇限流或瞬时故障退避重试上限
     default: "3"
 
   - key: max_repos
     type: string
     label: 单条消息最多处理链接数
-    description: 一条消息里最多处理几个仓库链接，默认 5，超出忽略
+    description: 超出上限的后续链接忽略，默认 5
     default: "5"
 
   - key: summary_min_chars
     type: string
     label: 总结最小字数
-    description: LLM 总结的目标字数（默认 50）；GitHub 项目在 README 充分时按 150~500 字写，内容稀少时允许如实写短或留空
     default: "50"
 
   - key: summary_max_chars
     type: string
     label: 总结最大字数
-    description: LLM 总结的最多字数，默认 500；GitHub 项目在内容充分时按 150~500 字写
     default: "500"
+
   - key: key_image_count
     type: string
-    label: 随总结发送的关键图片数
-    description: HF/MS 模型页从 README 提取并随总结发送的关键图片数量，默认 2，0 关闭
+    label: README 关键附图数量
+    description: 仓库主页汇总时从 README 提取的关键架构/效果附图张数，0 = 不附 README 图
     default: "2"
+
   - key: key_image_proxy
     type: string
-    label: 关键图片代理前缀
-    description: HF/MS 模型页关键图片走该代理再发图，默认 wsrv.nl；留空则直接发原图 URL
+    label: 图片压缩代理前缀
+    description: README 关键图前缀（例如 https://wsrv.nl/?url=），留空不转换
     default: "https://wsrv.nl/?url="
 
   - key: card_enabled
     type: bool
-    label: 发送仓库卡片图
-    description: 每个仓库段末尾附带 HTML 模板渲染的卡片图（走主程序 T2I 服务）；关闭则只发文本
+    label: 生成 T2I 信息卡片
+    description: 仓库/目录/代码使用仓库卡，Issue 和 PR 使用各自专属卡片
     default: true
 
   - key: card_template
     type: string
-    label: 卡片模板编号
-    description: 仅用于 GitHub 卡片：templates/ 下 card-N（N=1~5）；random 在 1~5 间随机选一个；HF/MS 模型卡固定用 card-6；默认 5
-    default: "5"
+    label: 仓库卡片模板（1 / 2）
+    description: 1 = 均衡层次版（默认，含官方平台 badge 与 Language）；2 = 极简大字名片对比版；random = 随机
+    default: "1"
 
   - key: card_width
     type: string
-    label: 卡片渲染宽度
-    description: 渲染视口宽度像素（卡片尺寸），默认 900
+    label: 卡片宽度（px）
     default: "900"
 
   - key: card_height
     type: string
-    label: 卡片渲染高度
-    description: 渲染视口高度像素（卡片尺寸），默认 450
+    label: 卡片基准高度（px）
     default: "450"
 
   - key: github_token
     type: string
-    label: GitHub API Token（可选）
-    description: 填写 GitHub Personal Access Token 后，GitHub API 限流从 60 次/小时提升至 5000 次/小时，并可访问私有仓库；留空使用匿名免费层级（60 次/小时）
+    label: GitHub Token（可选）
+    default: ""
+
+  - key: gitee_token
+    type: string
+    label: Gitee Token（可选）
+    default: ""
+
+  - key: gitcode_token
+    type: string
+    label: GitCode Token（可选）
+    default: ""
+
+  - key: atomgit_token
+    type: string
+    label: AtomGit Token（可选）
+    default: ""
+
+  - key: gitlab_token
+    type: string
+    label: GitLab Private Token（可选）
+    default: ""
+
+  - key: gitea_token
+    type: string
+    label: Gitea Token（可选）
     default: ""

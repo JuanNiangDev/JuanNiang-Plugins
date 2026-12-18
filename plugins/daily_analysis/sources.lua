@@ -365,23 +365,44 @@ return function(jn, common)
         return out
     end
 
+    local function format_reply_preview(nick, raw_body)
+        local src = strip_wm(tostring(raw_body or ""))
+        if common.strip_reply_prefixes then
+            src = common.strip_reply_prefixes(src)
+        end
+        -- 历史回查（数据库原文）可能仍含未展开 CQ 码，先折叠再截断，防止截断出半截 [CQ:...]
+        src = src:gsub("%[CQ:image,[^%]]*%]", "[图片]")
+        src = src:gsub("%[CQ:forward,[^%]]*%]", "[聊天记录]")
+        src = src:gsub("%[CQ:record,[^%]]*%]", "[语音]")
+        src = src:gsub("%[CQ:video,[^%]]*%]", "[视频]")
+        src = src:gsub("%[CQ:file,[^%]]*%]", "[文件]")
+        src = src:gsub("%[CQ:json,[^%]]*%]", "[卡片]")
+        src = src:gsub("%[CQ:xml,[^%]]*%]", "[卡片]")
+        src = src:gsub("%[CQ:at,[^%]]*name=([^,%]]+)[^%]]*%]", function(nm)
+            return "@" .. cq_unescape(nm)
+        end)
+        src = src:gsub("%[CQ:[^%]]*%]", "")
+        src = src:gsub("\r", ""):gsub("%s*\n+%s*", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if src == "" then return "" end
+        src = src:gsub("」】", "」]")
+        local safe_nick = strip_wm(tostring(nick or "群友")):gsub("[【】「」\r\n]", " "):gsub("^%s+", ""):gsub("%s+$", "")
+        if safe_nick == "" then safe_nick = "群友" end
+        return "【回复 " .. safe_nick .. "：「" .. da_clip(src, 140) .. "」】"
+    end
+
     local function da_reply_text(id, expanded_by_msg_id)
         local num_id = tonumber(id)
         if num_id and type(expanded_by_msg_id) == "table" and expanded_by_msg_id[tostring(num_id)] then
             local row = expanded_by_msg_id[tostring(num_id)]
-            local src = strip_wm(tostring(row.content or ""))
-            if src ~= "" then
-                return "【回复 " .. tostring(row.nickname or "群友") .. "：「" .. da_clip(src, 140) .. "」】"
-            end
+            local txt = format_reply_preview(row.nickname, row.content)
+            if txt ~= "" then return txt end
         end
         local rows, err = jn.database.query([[
             SELECT nickname, content FROM ]] .. common.TABLE_MESSAGES .. [[
             WHERE message_id = ? LIMIT 1
         ]], { num_id })
         if err or type(rows) ~= "table" or not rows[1] then return "" end
-        local src = strip_wm(rows[1].content or "")
-        if src == "" then return "" end
-        return "【回复 " .. tostring(rows[1].nickname or "群友") .. "：「" .. da_clip(src, 140) .. "」】"
+        return format_reply_preview(rows[1].nickname, rows[1].content)
     end
 
     function M.expand_cq_content(raw, fallback, expanded_by_msg_id)
@@ -567,6 +588,7 @@ return function(jn, common)
                         images = images,
                     }
                 elseif rkind and rname and rurl then
+                    rname = strip_wm(rname):gsub("^%s+", ""):gsub("%s+$", "")
                     local title_guess = ""
                     if clean[2] and not clean[2]:find("^https?://") then
                         title_guess = strip_leading_decor(clean[2])
@@ -604,19 +626,25 @@ return function(jn, common)
     function M.collect_sources(messages)
         local projects, pindex = {}, {}
         local projects_on = da_bool("enable_projects", true)
+        local project_imgs_on = da_bool("send_project_images", false)
         local bot_article, bot_raw, card_articles = {}, {}, {}
         local img_total = 0
 
         local function register_bot_blocks(src_text)
             for _, b in ipairs(M.parse_bot_blocks(src_text)) do
                 if projects_on and b.kind == "repo" and b.name ~= "" then
-                    local key = b.name:lower()
+                    local clean_name = strip_wm(b.name):gsub("^%s+", ""):gsub("%s+$", "")
+                    b.name = clean_name
+                    local key = clean_name:lower()
                     b.key = key
                     b.kind = b.repo_kind or infer_repo_kind(b.url)
+                    if not project_imgs_on then
+                        b.images = {}
+                    end
                     local prev_idx = pindex[key]
                     if prev_idx then
                         local prev = projects[prev_idx]
-                        if (not prev.text or #b.text > #prev.text) or (#b.images > #prev.images) then
+                        if (not prev.text or #b.text > #prev.text) or (project_imgs_on and #b.images > #prev.images) then
                             img_total = img_total + #b.images
                             projects[prev_idx] = b
                         end
@@ -814,13 +842,24 @@ return function(jn, common)
         return projects, articles
     end
 
-    function M.quote_source_text(messages, msg_id_or_ids)
+    local function sender_matches(actual_nick, expected_sender)
+        local e = strip_wm(tostring(expected_sender or "")):gsub("%s+", ""):lower()
+        if e == "" then return true end
+        local a = strip_wm(tostring(actual_nick or "")):gsub("%s+", ""):lower()
+        if a == "" then return true end
+        return a == e or a:find(e, 1, true) ~= nil or e:find(a, 1, true) ~= nil
+    end
+
+    function M.quote_source_text(messages, msg_id_or_ids, expected_sender)
         if type(messages) ~= "table" then return nil end
 
-        local function extract_single(idx)
+        local function extract_single(idx, check_sender)
             local row = messages[idx]
             if type(row) ~= "table" then return nil, nil end
             local m = row._source_msg or row
+            if check_sender and not sender_matches(m.nickname or row.nickname, expected_sender) then
+                return nil, nil
+            end
             local uid = m.user_id ~= nil and tostring(m.user_id) or nil
             local raw = tostring(m.raw_message or "")
             local fid = raw:match("%[CQ:forward,id=([^,%]]+)%]")
@@ -841,7 +880,7 @@ return function(jn, common)
                 local idx = tonumber(raw_id)
                 if idx and not seen_idx[idx] then
                     seen_idx[idx] = true
-                    local txt, uid = extract_single(idx)
+                    local txt, uid = extract_single(idx, #parts == 0)
                     if txt then
                         if not base_uid then base_uid = uid end
                         if not base_uid or not uid or uid == base_uid then
@@ -856,7 +895,7 @@ return function(jn, common)
 
         local idx = tonumber(msg_id_or_ids)
         if not idx then return nil end
-        local txt = extract_single(idx)
+        local txt = extract_single(idx, true)
         return txt
     end
 

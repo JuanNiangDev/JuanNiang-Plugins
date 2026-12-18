@@ -56,8 +56,8 @@ configs:
 
   - key: llm_timeout
     type: string
-    label: LLM 超时（秒）
-    description: 调用主程序 LLM 的超时秒数，默认 60
+    label: 单篇 LLM 超时基准（秒）
+    description: 单篇文章的 LLM 基准超时秒数，默认 60；整批总超时按 基准 × 篇数 自适应（如 10 篇为 600 秒）
     default: "60"
 
   - key: max_articles
@@ -87,19 +87,31 @@ configs:
   - key: batch_window
     type: string
     label: 攒批窗口（秒）
-    description: 收到最后一条公众号链接起算的等待秒数（防抖窗口），期间再发链接会重置倒计时并并入同一批；0 = 不攒批立即发送
+    description: 收到最后一条公众号链接起算的等待秒数（防抖滑动窗口），期间再发链接会重置倒计时并并入同一批；0 = 不攒批立即发送
     default: "60"
 
-  - key: batch_threshold
+  - key: batch_max_count
     type: string
-    label: 攒批阈值（条）
-    description: 窗口内攒满这么多条链接立即发送；同时是「合并转发」的门槛，条数 ≥ 该值才合并转发（设为 1 即每条都走合并转发），否则每篇一条普通消息
-    default: "3"
+    label: 单批最多攒几篇
+    description: 攒批期间累计达到该篇数时立即先发一批（避免等待过多超时），0 = 不限制篇数、仅等攒批窗口到期后统一发送
+    default: "10"
+
+  - key: batch_per_group
+    type: bool
+    label: 同群共享攒批窗口
+    description: 开启后同一群内不同群友在攒批窗口内发的公众号链接也会合并为一条汇总；关闭则按「群 + 发送人」分别攒批
+    default: true
+
+  - key: forward_min_count
+    type: string
+    label: 合并转发门槛（篇）
+    description: 汇总后有效文章数 ≥ 该值时走合并转发（默认 1 即单篇也发合并转发卡片）；不足时每篇发一条普通消息
+    default: "1"
 
   - key: merge_forward
     type: bool
     label: 合并转发投递（总开关）
-    description: 开启后，一批链接数量 ≥ 攒批阈值（默认 3）才合并成一条转发；不足阈值或关闭本开关时，每篇发一条普通消息（文本 + 封面）
+    description: 开启后，汇总文章数 ≥ 合并转发门槛（默认 1）时合并成一条转发；关闭则每篇发一条普通消息（文本 + 封面）
     default: true
 
   - key: forward_sender_name

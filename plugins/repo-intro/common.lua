@@ -34,14 +34,23 @@ return function(jn)
     end
 
     function M.truncate(str, e)
-        local max = M.cfg_num("max_readme_chars", 10000)
-        if e and e.kind == "github" then
-            max = M.cfg_num("github_readme_max_chars", 30000)
-        elseif M.is_model_entry(e) then
-            max = M.cfg_num("model_readme_max_chars", 30000)
+        local s = tostring(str or "")
+        local max
+        if type(e) == "number" then
+            max = e
+        else
+            max = M.cfg_num("max_readme_chars", 10000)
+            if type(e) == "table" then
+                if e.kind == "github" or e.kind == "gitee" or e.kind == "gitcode" or e.kind == "atomgit" or e.kind == "gitlab" or e.kind == "gitea" then
+                    max = M.cfg_num("github_readme_max_chars", 30000)
+                elseif M.is_model_entry(e) then
+                    max = M.cfg_num("model_readme_max_chars", 30000)
+                end
+            end
         end
-        if #str > max then return str:sub(1, max) end
-        return str
+        if max <= 0 then return "" end
+        if #s > max then return s:sub(1, max) end
+        return s
     end
 
     function M.url_encode(s)

@@ -511,6 +511,38 @@ local function send_onebot_msg_raw(target, segs)
     return jn.onebot11.send_private_msg(target.target_id, segs)
 end
 
+local function send_onebot_msg_sync_raw(target, segs)
+    if target.message_type == "group" then
+        if jn.onebot11.send_group_msg_sync then
+            return jn.onebot11.send_group_msg_sync(target.target_id, segs)
+        end
+    elseif jn.onebot11.send_private_msg_sync then
+        return jn.onebot11.send_private_msg_sync(target.target_id, segs)
+    end
+    return nil, nil
+end
+
+local function is_timeout_err(err)
+    local s = tostring(err or ""):lower()
+    return s:find("timeout", 1, true) ~= nil or s:find("deadline exceeded", 1, true) ~= nil
+end
+
+local function dispatch_with_text_fallback(target, segs, fallback_segs)
+    if fallback_segs and #fallback_segs > 0 then
+        local ok, err = send_onebot_msg_sync_raw(target, segs)
+        if ok ~= nil then
+            if ok then return true, nil end
+            if is_timeout_err(err) then
+                jn.log.warn("[" .. PLUGIN .. "] 图文发送响应超时，跳过纯文本降级防双发: " .. tostring(err))
+                return false, err
+            end
+            jn.log.warn("[" .. PLUGIN .. "] 封面/图文发送失败，直接发送纯文本总结（不补发图片）: " .. tostring(err))
+            return send_onebot_msg_raw(target, fallback_segs)
+        end
+    end
+    return send_onebot_msg_raw(target, segs)
+end
+
 local pump_send_queue
 
 local function schedule_send_pump()
@@ -527,7 +559,7 @@ local function schedule_send_pump()
     else
         while #send_queue > 0 do
             local task = table.remove(send_queue, 1)
-            send_onebot_msg_raw(task.target, task.segs)
+            dispatch_with_text_fallback(task.target, task.segs, task.fallback_segs)
             last_send_at = os.time()
         end
     end
@@ -543,22 +575,22 @@ pump_send_queue = function()
         return
     end
     local task = table.remove(send_queue, 1)
-    send_onebot_msg_raw(task.target, task.segs)
+    dispatch_with_text_fallback(task.target, task.segs, task.fallback_segs)
     last_send_at = os.time()
     if #send_queue > 0 then
         schedule_send_pump()
     end
 end
 
-local function send_onebot_msg(target, segs)
+local function send_onebot_msg(target, segs, fallback_segs)
     local interval = get_send_interval()
     local elapsed = os.time() - last_send_at
     if #send_queue == 0 and (interval <= 0 or last_send_at == 0 or elapsed >= interval) then
-        local res, err = send_onebot_msg_raw(target, segs)
+        local res, err = dispatch_with_text_fallback(target, segs, fallback_segs)
         last_send_at = os.time()
         return res, err
     end
-    send_queue[#send_queue + 1] = { target = target, segs = segs }
+    send_queue[#send_queue + 1] = { target = target, segs = segs, fallback_segs = fallback_segs }
     schedule_send_pump()
     return true, nil
 end
@@ -576,32 +608,27 @@ local function send_onebot_forward_sync(target, nodes)
     return res, err
 end
 
--- 发送文本 + 图片（quote 仅首条）
+-- 发送文本 + 图片（quote 仅首条）；封面发送明确失败时直接发纯文本总结，不补发图片
 local function send_payload(target, text, images, quote)
-    local segs = {}
+    local text_segs = {}
     if quote and target.reply_quote and target.message_id and tostring(target.message_id) ~= ""
         and tostring(target.message_id) ~= "0" then
-        segs[#segs + 1] = { type = "reply", data = { id = tostring(target.message_id) } }
+        text_segs[#text_segs + 1] = { type = "reply", data = { id = tostring(target.message_id) } }
     end
-    segs[#segs + 1] = { type = "text", data = { text = text } }
+    text_segs[#text_segs + 1] = { type = "text", data = { text = text } }
+
+    local segs = {}
+    for _, s in ipairs(text_segs) do segs[#segs + 1] = s end
+    local has_imgs = false
     if images then
         for _, url in ipairs(images) do
             if url and url ~= "" then
                 segs[#segs + 1] = { type = "image", data = { file = url } }
+                has_imgs = true
             end
         end
     end
-    return send_onebot_msg(target, segs)
-end
-
-local function send_images_only(target, imgs)
-    for i = 1, #imgs, 4 do
-        local segs = {}
-        for k = i, math.min(i + 3, #imgs) do
-            segs[#segs + 1] = { type = "image", data = { file = imgs[k] } }
-        end
-        send_onebot_msg(target, segs)
-    end
+    return send_onebot_msg(target, segs, has_imgs and text_segs or nil)
 end
 
 local function node_content(text, images)
@@ -643,10 +670,14 @@ deliver_batch = function(batch)
         local _, ferr = send_onebot_forward_sync(t, nodes)
         if ferr == nil then return end
 
-        -- 带图转发可能被 QQ 拒绝：先退成纯文本合并转发并单独补图，仍失败再降级普通消息
+        -- 带图转发被拒绝/失败：退成纯文本合并转发且不补发图片；超时则不重复发送
         local has_imgs = false
         for _, it in ipairs(items) do
             if it.images and #it.images > 0 then has_imgs = true; break end
+        end
+        if is_timeout_err(ferr) then
+            jn.log.warn("[" .. PLUGIN .. "] 合并转发等待回包超时，按已投递处理以防重复: " .. tostring(ferr))
+            return
         end
         if has_imgs then
             local text_nodes = {}
@@ -655,16 +686,14 @@ deliver_batch = function(batch)
             end
             local _, ferr2 = send_onebot_forward_sync(t, text_nodes)
             if ferr2 == nil then
-                jn.log.warn("[" .. PLUGIN .. "] 合并转发带图失败，已改纯文本转发并单独补图: " .. tostring(ferr))
-                local all_imgs = {}
-                for _, it in ipairs(items) do
-                    for _, u in ipairs(it.images or {}) do
-                        if u and u ~= "" then all_imgs[#all_imgs + 1] = u end
-                    end
-                end
-                if #all_imgs > 0 then send_images_only(t, all_imgs) end
+                jn.log.warn("[" .. PLUGIN .. "] 合并转发带图失败，已直接发送纯文本合并转发（不补发图片）: " .. tostring(ferr))
                 return
             end
+            if is_timeout_err(ferr2) then
+                jn.log.warn("[" .. PLUGIN .. "] 纯文本合并转发等待回包超时，按已投递处理以防重复: " .. tostring(ferr2))
+                return
+            end
+            ferr = ferr2
         end
         jn.log.warn("[" .. PLUGIN .. "] 合并转发失败，改用普通消息: " .. tostring(ferr))
     end
