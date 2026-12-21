@@ -18,10 +18,17 @@ import (
 const chunkSize = 300
 
 type PluginManifest struct {
-	Name        string `yaml:"name"`
-	Version     string `yaml:"version"`
-	Author      string `yaml:"author"`
-	Description string `yaml:"description"`
+	Name        string             `yaml:"name"`
+	Version     string             `yaml:"version"`
+	Author      string             `yaml:"author"`
+	Description string             `yaml:"description"`
+	Permissions []string           `yaml:"permissions"`
+	Memory      PluginMemoryConfig `yaml:"memory"`
+}
+
+type PluginMemoryConfig struct {
+	Output   string `yaml:"output"`
+	LongTerm string `yaml:"long_term"`
 }
 
 type PluginEntry struct {
