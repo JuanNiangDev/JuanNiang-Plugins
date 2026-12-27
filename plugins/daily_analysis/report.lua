@@ -562,15 +562,6 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             local cap = (s.key == "critique" and s.cap > 0) and -1 or s.cap
             emit(s.key, s.title, cap, items)
         end
-        if stats.analyzed and stats.analyzed < stats.stream_count and #sections > 0 then
-            local note = string.format("⚠️ 分片分析覆盖 %d/%d 条有效语料，未覆盖的讨论不计入内容总结。",
-                stats.analyzed, stats.stream_count)
-            if sections[1].key == "overview" then
-                sections[1].items[1] = sections[1].items[1] .. "\n" .. note
-            else
-                table.insert(sections, 1, {key = "coverage", title = "分析范围", items = {note}})
-            end
-        end
         return sections
     end
 
@@ -604,9 +595,9 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         end
 
         if common.da_bool("enable_projects", true) and enrich.enrich_repos_async then
-            enrich.enrich_repos_async(projects, after_repos, group_id)
+            enrich.enrich_repos_async(projects, after_repos, group_id, stats.collected_at)
         else
-            if common.da_bool("enable_projects", true) then enrich.enrich_repos(projects, group_id) end
+            if common.da_bool("enable_projects", true) then enrich.enrich_repos(projects, group_id, stats.collected_at) end
             after_repos()
         end
     end
@@ -618,7 +609,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         else
             projects, articles = sources.collect_sources(messages or {})
         end
-        if common.da_bool("enable_projects", true) then enrich.enrich_repos(projects, group_id) end
+        if common.da_bool("enable_projects", true) then enrich.enrich_repos(projects, group_id, stats.collected_at) end
 
         local sec_configs = M.parse_sections_config()
         local juya_items, news_items, news_lim = {}, {}, 70
@@ -736,6 +727,21 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return nodes
     end
 
+    local function nested_nodes(cards, uin, name)
+        local outer = {}
+        for i, card in ipairs(cards) do
+            local inner = {}
+            for j, node in ipairs(build_forward_nodes(card.secs, uin, name)) do
+                if type(node.content) == "string" then
+                    node.content = {{type = "text", data = {text = node.content}}}
+                end
+                inner[j] = {type = "node", data = node}
+            end
+            outer[i] = {user_id = uin, nickname = name, content = inner}
+        end
+        return outer
+    end
+
     local function nodes_have_images(nodes)
         for _, n in ipairs(nodes or {}) do
             if type(n.content) == "table" then
@@ -801,7 +807,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
 
     -- 小日报保留一张卡。大日报按已配置的板块顺序组卡，单个超长板块按条续发。
     local categories = {
-        overview = 1, top = 1, topics = 1, coverage = 1,
+        overview = 1, top = 1, topics = 1,
         scenes = 2, quotes = 2, titles = 2, critique = 2,
         projects = 3, ai_monitor = 3, news = 4,
     }
@@ -864,6 +870,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         if e:find("no message receipt", 1, true) or e:find("not confirmed", 1, true)
             or e:find("timeout", 1, true) or e:find("deadline exceeded", 1, true)
             or e:find("no active connection", 1, true) then return nil end
+        if task.cards then return task.cards end
         if e ~= "no_forward_api" then
             if nodes_have_images(nodes) then return {{secs = task.secs, plain = true}} end
             if #task.secs > 1 then
@@ -906,8 +913,9 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             end
             local task = table.remove(job.tasks, 1)
             local ok, err, nodes
-            if task.secs then
-                nodes = build_forward_nodes(task.secs, job.uin, job.name)
+            if task.secs or task.cards then
+                nodes = task.cards and nested_nodes(task.cards, job.uin, job.name)
+                    or build_forward_nodes(task.secs, job.uin, job.name)
                 if task.plain then nodes = nodes_text_only(nodes, job.uin, job.name) end
                 ok, err = send_onebot_forward_sync(job.kind, job.id, nodes)
             else
@@ -921,7 +929,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                 job.nodes = job.nodes + (nodes and #nodes or 1)
             else
                 local parts = nodes and subdivide(task, nodes, err)
-                local label = task.secs and task.secs[1].key or "text"
+                local label = task.cards and "嵌套转发" or task.secs and task.secs[1].key or "text"
                 jn.log.warn(string.format("[%s] %s 发送失败，%s：%s", common.PLUGIN_NAME, label,
                     parts and "仅拆分当前卡片" or "未确认", tostring(err)))
                 if parts then
@@ -948,6 +956,13 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             uin = get_bot_uin()
             if uin <= 0 then uin = 1772023368 end
             tasks = forward_tasks(sections, uin, name)
+            if #tasks > 1 and common.da_bool("nested_forward", false) then
+                if jn.onebot11.supports_nested_forward then
+                    tasks = {{cards = tasks}}
+                else
+                    jn.log.warn("[daily_analysis] 当前 Neo 不支持嵌套转发，按原分卡发送")
+                end
+            end
         else
             tasks = text_tasks(sections, mode)
         end

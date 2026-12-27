@@ -1,5 +1,5 @@
 name: "daily_analysis"
-version: "1.6.0"
+version: "1.7.0"
 author: "Churnie HXCN"
 description: "群聊日报：跨片关联话题与典故，按原话还原多人名场面，精选金句、群友头衔及点评，支持分类合并转发"
 entry: "main.lua"

@@ -19,7 +19,7 @@ configs:
   - key: llm_timeout
     type: string
     label: "LLM 分析超时（秒）"
-    description: "日报主分析、新闻合并与未总结项目补全调用 LLM 的超时秒数，默认 360"
+    description: "日报主分析与新闻合并调用 LLM 的超时秒数，默认 360"
     default: "360"
 
   - key: fetch_limit
@@ -55,7 +55,7 @@ configs:
   - key: map_chunk_chars
     type: string
     label: "分段切片目标字符数"
-    description: "开启 Map-Reduce 时每段切片的目标字符长度（默认 35000），按 UTF-8 字符计，最多 8 段；靠近边界时优先在聊天停顿处切分"
+    description: "开启 Map-Reduce 时每段切片的目标字符长度（默认 35000），按 UTF-8 字符计。常规模式最多 8 段。话题、名场面、金句或头衔不限量时，每段最多 150 条，按需增加段数"
     default: "35000"
 
   - key: map_context
@@ -124,7 +124,7 @@ configs:
   - key: enable_projects
     type: bool
     label: "开源项目总结"
-    description: "开启后收集仓库链接与 repo-intro 卡片并生成开源项目板块；关闭后不收集、不补全简介、不发送该板块"
+    description: "优先复制本群近 24 小时 repo-intro 原文，补入水印卡片与裸链接。展示全部请将 projects 上限设为 -1"
     default: true
 
   - key: send_project_images
@@ -254,6 +254,11 @@ configs:
     description: 把被回复消息的前 140 字（含 [图#]/[转发#] 标签）作为上下文并入语料
     default: true
 
+  - key: nested_forward
+    type: bool
+    label: "多张日报卡片合为一条"
+    description: "仅 forward 模式生效。将多张卡片嵌入一条合并转发，需 Neo 和协议端支持。单卡保持原样"
+    default: false
   - key: forward_card_nodes
     type: string
     label: "合并转发每卡目标节点数"
