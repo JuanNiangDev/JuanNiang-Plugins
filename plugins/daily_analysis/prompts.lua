@@ -1,4 +1,4 @@
--- 分片只记录线索。原话取自消息流，写作和人设留给最终一轮。
+-- 不限量板块随分片出稿，其余板块由全局汇总生成。
 return function(jn, common)
     local M = {}
 
@@ -26,20 +26,43 @@ return function(jn, common)
         return system
     end
 
-    function M.build_map_prompt(stream, first, last)
+    function M.build_map_prompt(stream, first, last, caps)
+        local fields, rules = {}, {}
+        local event = '{"ids":[12,15,16],"topic":"具体议题或原词","setup":"起因和人物","turn":"关键回应或结论"'
+        if caps.topics == -1 then
+            event = '{"ids":[12,15,16],"topic":"具体标题","summary":"起因、关键回应和结果","participants":"昵称"'
+            rules[#rules + 1] = "逐个写出所有独立话题。短问答、小插曲、少数人的分支也要保留，不按热度筛选。用原词或结局作标题，摘要说明谁说了什么、转折和分歧，留住有依据的梗。仅作线索、未成讨论的事件将 summary 留空。"
+        end
+        fields[1] = '"events":[' .. event .. ',"reference":"有依据的出处与双关","evidence":"支持这个理解的原词","callback":"可能跨片呼应的线索"}]'
+        if caps.scenes == -1 then
+            fields[#fields + 1] = '"scenes":[{"msg_ids":[12,15],"reason":""}]'
+            rules[#rules + 1] = "逐组保留多人接龙、反转、误读和回扣，按顺序选 2–6 条，跳过插话。"
+        end
+        if caps.quotes == -1 then
+            fields[#fields + 1] = '"golden_quotes":[{"msg_ids":[16],"reason":""}]'
+            rules[#rules + 1] = "逐条保留独立成梗的单人金句，可引用同一人的多句话，和名场面不重复。"
+        end
+        if caps.scenes == -1 or caps.quotes == -1 then
+            rules[#rules + 1] = "msg_ids 只选有正文的消息，最后一条必须落在核心区。reason 点出哪个词变了意思、谁接了哪句或出处，没有额外信息就留空。"
+        end
+        if caps.titles == -1 then
+            fields[#fields + 1] = '"user_titles":[{"user":"昵称","title":"","description":""}]'
+            rules[#rules + 1] = "为每位有鲜明行为的群友写一个头衔，用这段聊天中的具体行为说明。"
+        end
         return string.format([[整理核心区 #%d 到 #%d 的事件。区外仅作上下文，按关键回应或包袱落点归属，避免跨片重复。
-不要写成稿。记录不同的讨论、技术结论、个人经历和多人名场面，也保留尚未接完的铺垫。
+沿时间线逐段检查不同的讨论、技术结论、个人经历和多人名场面，也保留尚未接完的铺垫。
 短句、重复句式、看似无关的追问可能才是关键。图和转发引发的反应要连回原消息。
-每个事件只选最能还原现场的 1–6 条全局消息编号，按时间排序，保留铺垫、反转和给出出处的后一句。
-同一段对话只记一次。普通讨论不用硬找笑点。未知字段留空。
-{"events":[{"ids":[12,15,16],"topic":"具体议题或重复出现的原词","setup":"起因和人物","turn":"关键回应或结论","reference":"有依据的出处与双关","evidence":"支持这个理解的原词","callback":"可能跨片呼应的线索"}]}
+每个事件只选最能还原现场的 1–6 条全局消息编号，按时间排序，最后一条必须在核心区。保留铺垫、反转和给出出处的后一句。
+同一段对话只记一次。普通讨论不用硬找笑点。未知字段留空。展示文案只用群昵称，不写编号。
+%s
+{%s}
 消息格式为 [#全局编号 时间] 昵称: 正文。
-%s]], first, last, stream)
+%s]], first, last, table.concat(rules, "\n"), table.concat(fields, ","), stream)
     end
 
     local function quota(n)
         if not n or n == 0 then return "关闭，返回空数组" end
-        if n < 0 then return "不限量，仅选有独立价值的内容" end
+        if n < 0 then return "不限条数，按时间逐段列全，短讨论和少数人参与的独立内容也保留，只合并重复项" end
         return "至多 " .. n .. " 条，不必凑满"
     end
 

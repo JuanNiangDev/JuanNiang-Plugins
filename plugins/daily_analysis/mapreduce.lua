@@ -28,21 +28,23 @@ return function(jn, common, prompts)
         return lines, sizes, math.max(0, total - 1)
     end
 
-    local function partition(messages, sizes, total, target)
+    local max_draft_messages = 150
+    local function partition(messages, sizes, total, target, full)
         local chunks, first = {}, 1
-        local budget = math.max(target, math.ceil(total / 8))
+        local budget = full and target or math.max(target, math.ceil(total / 8))
+        local limit = full and max_draft_messages or math.huge
         while first <= #messages do
             local last, size = first, sizes[first]
             local best, longest = nil, 59
-            while last < #messages and size + sizes[last + 1] <= budget do
-                if size >= budget * 0.8 then
+            while last < #messages and last - first + 1 < limit and size + sizes[last + 1] <= budget do
+                if size >= budget * 0.8 or last - first + 1 >= limit * 0.8 then
                     local gap = (messages[last + 1].ts or 0) - (messages[last].ts or 0)
                     if gap >= longest then best, longest = last, gap end
                 end
                 last = last + 1
                 size = size + sizes[last]
             end
-            if #chunks == 7 then last = #messages
+            if not full and #chunks == 7 then last = #messages
             elseif last < #messages and best then last = best end
             chunks[#chunks + 1] = { first = first, last = last, depth = 0 }
             first = last + 1
@@ -124,6 +126,38 @@ return function(jn, common, prompts)
         return children
     end
 
+    local per_part = {topics = "topics", quotes = "golden_quotes", scenes = "scenes", titles = "user_titles"}
+
+    -- 核心区互不重叠。只从落点所在的片取稿，避免相邻片把同一段上下文再写一次。
+    local function collect_drafts(parts, caps)
+        local drafts, seen = {}, {}
+        for key, field in pairs(per_part) do
+            if caps[key] == -1 then drafts[field] = {} end
+        end
+        for _, p in ipairs(parts) do
+            for field, items in pairs(drafts) do
+                local rows = field == "topics" and p.result.events or p.result[field]
+                for _, row in ipairs(rows or {}) do
+                    local ids = row.ids or row.msg_ids or {}
+                    local anchor = tonumber(ids[#ids])
+                    local key = field == "user_titles" and row.user or anchor
+                    if field == "topics" then
+                        key = (row.summary or "") ~= "" and ((row.topic or "") .. "\n" .. row.summary) or nil
+                        row = {title = row.topic, summary = row.summary, participants = row.participants}
+                    end
+                    if key and (not anchor or (anchor >= p.first and anchor <= p.last)) then
+                        local id = field .. ":" .. key
+                        if not seen[id] then
+                            seen[id] = true
+                            items[#items + 1] = row
+                        end
+                    end
+                end
+            end
+        end
+        return drafts, next(seen) ~= nil
+    end
+
     function M.run_main_llm_with_fallback(group_id, messages, stats, persona, caps, hooks, on_done)
         local timeout = math.max(30, common.da_num("llm_timeout", 360))
         local threshold = common.da_num("map_reduce_threshold", 50000)
@@ -133,6 +167,14 @@ return function(jn, common, prompts)
         local fallback = common.da_string("fallback_text_provider", "")
         local cfg = read_resplit_config()
         local lines, sizes, total = format_lines(messages)
+        local full, needs_reduce, reduce_caps = false, false, {}
+        for _, key in ipairs({"topics", "quotes", "scenes", "titles", "critique"}) do
+            if per_part[key] and caps[key] == -1 then
+                full = true
+            elseif (caps[key] or 0) ~= 0 then
+                reduce_caps[key], needs_reduce = caps[key], true
+            end
+        end
         stats.total_chars = total
         local io_bytes, switched = 0, false
         local function use_fallback()
@@ -166,15 +208,24 @@ return function(jn, common, prompts)
             on_done(obj, err, math.floor(io_bytes / 2), model)
         end
 
-        local run_maps
+        local run_maps, drafts, has_drafts
         local function write_report(prompt, direct, retried)
             request(persona, prompt, direct and "单次分析" or "Reduce", function(obj, err, moderated)
-                if obj then return finish(obj) end
+                if obj then
+                    for field, items in pairs(drafts or {}) do obj[field] = items end
+                    return finish(obj)
+                end
                 if direct and moderated then
                     local parts = split({first = 1, last = #messages, depth = 0}, cfg)
                     if parts then return run_maps(parts) end
                 end
-                if retried or moderated then return finish(nil, err) end
+                if retried or moderated then
+                    if has_drafts then
+                        jn.log.warn("[" .. PLUGIN_NAME .. "] 汇总失败，保留分片成稿：" .. err)
+                        return finish(drafts)
+                    end
+                    return finish(nil, err)
+                end
                 -- Reduce 失败时沿用已有证据，单次分析失败时也保留整段聊天。
                 use_fallback()
                 jn.log.warn(string.format("[%s] 群 %d %s 失败，原范围重试：%s",
@@ -190,13 +241,15 @@ return function(jn, common, prompts)
                 table.sort(completed, function(a, b) return a.first < b.first end)
                 local events = {}
                 for _, p in ipairs(completed) do
-                    for _, event in ipairs(p.events) do events[#events + 1] = event end
+                    for _, event in ipairs(p.result.events) do events[#events + 1] = event end
                 end
                 stats.analyzed, stats.stream_count = #messages - missed, #messages
                 jn.log.info(string.format("[%s] 群 %d 分片分析覆盖 %d/%d 条，提取 %d 个事件",
                     PLUGIN_NAME, group_id, stats.analyzed, #messages, #events))
                 if #completed == 0 then return finish(nil, "全部分片分析失败") end
-                write_report(prompts.build_reduce_prompt(events, messages, stats, caps), false, false)
+                drafts, has_drafts = collect_drafts(completed, caps)
+                if not needs_reduce then return finish(drafts) end
+                write_report(prompts.build_reduce_prompt(events, messages, stats, reduce_caps), false, false)
             end
 
             -- 每轮完成后才能切换全局 Provider。子片和重试仍共用两路并发。
@@ -204,13 +257,17 @@ return function(jn, common, prompts)
                 local children = {}
                 run_with_concurrency(batch, 2, function(_, part, done)
                     local window = read_window(part, messages, lines, overlap)
-                    local prompt = prompts.build_map_prompt(window, part.first, part.last)
-                    request(prompts.map_system, prompt, "Map", function(obj, err, moderated)
+                    local prompt = prompts.build_map_prompt(window, part.first, part.last, caps)
+                    request(full and persona or prompts.map_system, prompt, "Map", function(obj, err, moderated)
                         if obj then
-                            part.events = obj.events
+                            part.result = obj
                             completed[#completed + 1] = part
                         else
                             local sub = moderated and split_budget > 0 and split(part, cfg)
+                            if not moderated and retrying and part.depth == 0 and part.last > part.first then
+                                -- 同范围重试仍失败时，二分一次，避免整片因输出过长而丢失。
+                                sub = split(part, {max_depth = 1, counts = {[0] = 2}})
+                            end
                             if sub then
                                 split_budget = split_budget - 1
                                 for _, child in ipairs(sub) do children[#children + 1] = child end
@@ -237,8 +294,8 @@ return function(jn, common, prompts)
             wave(parts, false)
         end
 
-        if total > threshold and total > target then
-            run_maps(partition(messages, sizes, total, target))
+        if (total > threshold and total > target) or (full and #messages > max_draft_messages) then
+            run_maps(partition(messages, sizes, total, target, full))
         else
             write_report(prompts.build_analysis_prompt(table.concat(lines, "\n"), stats, caps), true, false)
         end
