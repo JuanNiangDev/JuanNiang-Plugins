@@ -233,6 +233,12 @@ return function(jn, common, deps)
         return table.concat(lines, "\n")
     end
 
+    -- T2I 默认保留 24 小时。为延迟转发预留 6 小时，另留 1 小时余量。
+    local CARD_TTL = 17 * 3600
+    local function card_key(e)
+        return "intro:card:v1:" .. e.key
+    end
+
     local function compose_segments(batch)
         local segs, persisted = {}, {}
         local send_card = common.cfg_bool("card_enabled", true)
@@ -246,7 +252,8 @@ return function(jn, common, deps)
                 segs[#segs + 1] = { type = "text", data = { text = text } }
                 local entry_imgs = {}
                 if e.subtype == "repo" then
-                    local imgs = e.key_images or (deps.collect_readme_images and deps.collect_readme_images(e)) or {}
+                    -- 下载失败时只重发新卡片，避免同批失效的 README 附图再次阻塞。
+                    local imgs = not batch.card_retry and (e.key_images or deps.collect_readme_images(e)) or {}
                     for _, img in ipairs(imgs) do
                         segs[#segs + 1] = { type = "image", data = { file = img } }
                         entry_imgs[#entry_imgs + 1] = img
@@ -269,7 +276,8 @@ return function(jn, common, deps)
         return segs, persisted
     end
 
-    local function send_with_text_fallback(t, segments)
+    local function send_with_text_fallback(batch, segments)
+        local t = batch.target
         local text_segs, has_img = {}, false
         for _, seg in ipairs(segments) do
             if type(seg) == "table" and seg.type == "image" then
@@ -283,11 +291,22 @@ return function(jn, common, deps)
                 or jn.onebot11.send_private_msg_sync
             if sync_fn then
                 local ok, serr = sync_fn(t.target_id, segments)
-                if ok then return end
+                if ok then return "sent" end
                 local s = tostring(serr or ""):lower()
                 if s:find("timeout", 1, true) or s:find("deadline exceeded", 1, true) then
                     jn.log.warn("[repo-intro] 图文发送响应超时，跳过纯文本降级防双发: " .. tostring(serr))
-                    return
+                    return "unconfirmed"
+                end
+                if s:find("http download failed: 404", 1, true) then
+                    local has_card = false
+                    for _, e in ipairs(batch.entries) do
+                        if e.card_url and e.card_url ~= "" then
+                            has_card = true
+                            jn.cache.del(card_key(e))
+                            e.card_url = nil
+                        end
+                    end
+                    if has_card and not batch.card_retry then return "refresh" end
                 end
                 jn.log.warn("[repo-intro] 封面/图片发送失败，直接发送纯文本总结（不补发图片）: " .. tostring(serr))
                 segments = text_segs
@@ -298,25 +317,31 @@ return function(jn, common, deps)
         else
             jn.onebot11.send_private_msg(t.target_id, segments)
         end
+        return segments == text_segs and "text" or "sent"
     end
 
-    function M.compose_and_send(batch)
-        for _, e in ipairs(batch.entries) do
-            if e.owned_dedup then jn.cache.del("dedup:" .. e.key) end
-        end
+    local function compose_and_send(batch)
         local segments, persisted = compose_segments(batch)
         if segments then
             local t = batch.target
             if t.reply_quote and t.message_id ~= nil and tostring(t.message_id) ~= "" then
                 table.insert(segments, 1, { type = "reply", data = { id = tostring(t.message_id) } })
             end
-            send_with_text_fallback(t, segments)
-            if persisted and deps.persist_repo_history then
+            local status = send_with_text_fallback(batch, segments)
+            if status == "refresh" then
+                batch.card_retry = true
+                jn.log.warn("[repo-intro] 图片下载返回 404，重新渲染卡片后重试一次")
+                return M.start_cards(batch)
+            end
+            if status ~= "unconfirmed" and persisted and deps.persist_repo_history then
                 local gid = (t.message_type == "group") and (tonumber(t.target_id) or 0) or 0
                 for _, item in ipairs(persisted) do
-                    pcall(deps.persist_repo_history, gid, item.entry, item.text, item.images)
+                    pcall(deps.persist_repo_history, gid, item.entry, item.text, status == "text" and {} or item.images)
                 end
             end
+        end
+        for _, e in ipairs(batch.entries) do
+            if e.owned_dedup then jn.cache.del("dedup:" .. e.key) end
         end
     end
 
@@ -324,25 +349,25 @@ return function(jn, common, deps)
         for idx, ct in pairs(batch.pending_content or {}) do
             local e = batch.llm_usable and batch.llm_usable[idx]
             if e and common.has_valid_llm(e) then
-                ct.card_url = e.card_url or ""
                 if not e._group_sanitized and deps.repo_cache_set then
                     deps.repo_cache_set(e, ct)
                 end
             end
         end
-        M.compose_and_send(batch)
+        batch.pending_content = nil
+        compose_and_send(batch)
     end
 
     function M.start_cards(batch)
-        local usable = batch.llm_usable or {}
+        -- LLM 列表只含本次新请求。渲染需覆盖同一条消息里的缓存命中项。
+        local usable = batch.entries
         local is_group = batch.target and batch.target.message_type == "group"
-        if is_group then
+        if is_group and not batch.card_retry then
             for _, e in ipairs(usable) do
                 local view, changed = common.sanitize_entry_for_group(e)
                 if changed then
                     e._group_view = view
                     e._group_sanitized = true
-                    e.card_url = ""
                 end
             end
         end
@@ -354,7 +379,11 @@ return function(jn, common, deps)
         end
         local pending = 0
         for idx, e in ipairs(usable) do
-            if e._group_sanitized or not e.card_url or e.card_url == "" then
+            if e.from_cache and not e._group_sanitized and not batch.card_retry then
+                local cached = jn.cache.get(card_key(e))
+                e.card_url = cached and cached.url
+            end
+            if not e.skipped and not e.err and not e.card_url then
                 local html = render_card_html(e._group_view or e)
                 if html and html ~= "" then
                     pending = pending + 1
@@ -383,12 +412,15 @@ return function(jn, common, deps)
         card_ctx_batch_tbl[req_id] = nil
         if not batch then return end
         local idx = ctx and ctx.idx
-        local e = batch.llm_usable and idx and batch.llm_usable[idx]
+        local e = idx and batch.entries[idx]
         if err or not result or result == "" then
             jn.log.warn("[repo-intro] 卡片渲染失败 idx=" .. tostring(idx) .. " err=" .. tostring(err))
             if e then e.card_url = nil end
         else
-            if e then e.card_url = result end
+            e.card_url = result
+            if not e._group_sanitized and common.has_valid_llm(e) then
+                jn.cache.set(card_key(e), {url = result}, CARD_TTL)
+            end
         end
         batch.card_pending = (batch.card_pending or 1) - 1
         if batch.card_pending <= 0 then
