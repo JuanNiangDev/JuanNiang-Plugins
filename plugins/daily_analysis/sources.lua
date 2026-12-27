@@ -457,30 +457,39 @@ return function(jn, common)
         end
     end
 
-    local function detect_repo_in_text(clean_text)
-        local o, r = clean_text:match("github%.com/([%w%-_%.]+)/([%w%-_%.]+)")
-        if o and r then
-            r = r:gsub("%.git$", ""):gsub("[%)%,%.%!%?%;:]+$", "")
-            return "github", o .. "/" .. r, "https://github.com/" .. o .. "/" .. r
+    -- 裸链接、水印卡片与 repo-intro 历史使用同一标识。区分平台、数据集和具体议题。
+    function M.repo_key(kind, name, url)
+        local sub = url:match("^https?://[^/]+/(datasets)/") or url:match("^https?://[^/]+/(spaces)/") or ""
+        local issue, pr = url:match("/issues/(%d+)"), url:match("/pull/(%d+)")
+        local suffix = issue and "#issue:" .. issue or pr and "#pr:" .. pr or ""
+        return (kind .. ":" .. sub .. ":" .. name .. suffix):lower()
+    end
+
+    local function scan_repos(text, add)
+        for owner, repo, pos in text:gmatch("github%.com/([%w%-_%.]+)/([%w%-_%.]+)()") do
+            local rest = text:sub(pos, pos + 32)
+            local suffix = rest:match("^/issues/%d+") or rest:match("^/pull/%d+") or ""
+            local name = owner .. "/" .. repo:gsub("%.+$", ""):gsub("%.git$", "")
+            add("github", name, "https://github.com/" .. name .. suffix)
         end
-        local sub, ho, hr = clean_text:match("huggingface%.co/(models|datasets|spaces)/([%w%-_%.]+)/([%w%-_%.]+)")
-        if sub and ho and hr then
-            hr = hr:gsub("%.git$", ""):gsub("[%)%,%.%!%?%;:]+$", "")
-            return "hf", ho .. "/" .. hr, "https://huggingface.co/" .. sub .. "/" .. ho .. "/" .. hr
-        end
-        local ho2, hr2 = clean_text:match("huggingface%.co/([%w%-_%.]+)/([%w%-_%.]+)")
-        if ho2 and hr2 and ho2 ~= "api" and ho2 ~= "models" and ho2 ~= "datasets" and ho2 ~= "spaces" then
-            hr2 = hr2:gsub("%.git$", ""):gsub("[%)%,%.%!%?%;:]+$", "")
-            return "hf", ho2 .. "/" .. hr2, "https://huggingface.co/" .. ho2 .. "/" .. hr2
-        end
-        for _, host in ipairs({ "cn", "ai" }) do
-            local msub, mo, mr = clean_text:match("modelscope%." .. host .. "/(models|datasets)/([%w%-_%.]+)/([%w%-_%.]+)")
-            if msub and mo and mr then
-                mr = mr:gsub("%.git$", ""):gsub("[%)%,%.%!%?%;:]+$", "")
-                return "ms", mo .. "/" .. mr, "https://modelscope." .. host .. "/" .. msub .. "/" .. mo .. "/" .. mr
+        for _, sub in ipairs({"models", "datasets", "spaces"}) do
+            for owner, repo in text:gmatch("huggingface%.co/" .. sub .. "/([%w%-_%.]+)/([%w%-_%.]+)") do
+                local name = owner .. "/" .. repo:gsub("%.+$", "")
+                add("hf", name, "https://huggingface.co/" .. sub .. "/" .. name)
+            end
+            for host, owner, repo in text:gmatch("modelscope%.(%a+)/" .. sub .. "/([%w%-_%.]+)/([%w%-_%.]+)") do
+                if host == "cn" or host == "ai" then
+                    local name = owner .. "/" .. repo:gsub("%.+$", "")
+                    add("ms", name, "https://modelscope." .. host .. "/" .. sub .. "/" .. name)
+                end
             end
         end
-        return nil, nil, nil
+        for owner, repo in text:gmatch("huggingface%.co/([%w%-_%.]+)/([%w%-_%.]+)") do
+            if owner ~= "models" and owner ~= "datasets" and owner ~= "spaces" and owner ~= "api" then
+                local name = owner .. "/" .. repo:gsub("%.+$", "")
+                add("hf", name, "https://huggingface.co/" .. name)
+            end
+        end
     end
 
     local function strip_leading_decor(s)
@@ -534,16 +543,10 @@ return function(jn, common)
             local clean_line = strip_wm(line):gsub("%[CQ:[^%]]*%]", ""):gsub("\r", "")
             local trimmed = clean_line:gsub("^%s+", ""):gsub("%s+$", "")
 
-            if trimmed ~= "" then
-                if line_wm and cur_has_url then
-                    push_chunk()
-                end
-                if line_wm then cur_has_wm = true end
-                cur_lines[#cur_lines + 1] = line
-                if trimmed:find("https?://") then
-                    cur_has_url = true
-                end
-            end
+            if line_wm and trimmed ~= "" and cur_has_url then push_chunk() end
+            if line_wm then cur_has_wm = true end
+            cur_lines[#cur_lines + 1] = line
+            if trimmed:find("https?://") then cur_has_url = true end
         end
         push_chunk()
 
@@ -563,9 +566,15 @@ return function(jn, common)
             if #clean > 0 then
                 local joined = table.concat(clean, "\n")
                 local wx_hits = M.extract_wx_urls_from_text(joined)
-                local rkind, rname, rurl = detect_repo_in_text(joined)
+                local rkind, rname, rurl
+                -- repo-intro 最后一行是目标地址，摘要正文可能还提到其他仓库。
+                local function remember(kind, name, url)
+                    rkind, rname, rurl = kind, name, url
+                end
+                scan_repos(clean[#clean], remember)
+                if not rkind then scan_repos(joined, remember) end
 
-                if wx_hits[1] then
+                if wx_hits[1] and not (rurl and clean[#clean]:find(rurl, 1, true)) then
                     local title = strip_leading_decor(clean[1])
                     if title:find("https?://") or title:find("^原文链接[:：]") or title:find("^🔗") then
                         title = ""
@@ -607,7 +616,7 @@ return function(jn, common)
                         url = normalize_url(rurl),
                         title = title_guess,
                         summary = table.concat(sum_lines, "\n"),
-                        text = joined,
+                        text = strip_wm(table.concat(lines, "\n")):gsub("%[CQ:[^%]]*%]", ""):gsub("^%s+", ""):gsub("%s+$", ""),
                         images = images,
                         degraded = false,
                     }
@@ -636,7 +645,7 @@ return function(jn, common)
                 if projects_on and b.kind == "repo" and b.name ~= "" then
                     local clean_name = strip_wm(b.name):gsub("^%s+", ""):gsub("%s+$", "")
                     b.name = clean_name
-                    local key = clean_name:lower()
+                    local key = M.repo_key(b.repo_kind, clean_name, b.url)
                     b.key = key
                     b.kind = b.repo_kind or infer_repo_kind(b.url)
                     if not project_imgs_on then
@@ -731,16 +740,18 @@ return function(jn, common)
                 end
                 if is_bot_output(raw) then
                     register_bot_blocks(raw)
-                elseif fid then
+                end
+                if fid then
                     for _, node_txt in ipairs(M.collect_forward_watermarked_texts(fid)) do
                         register_bot_blocks(node_txt)
                     end
-                elseif is_bot_output(text) then
+                elseif not is_bot_output(raw) and is_bot_output(text) then
                     register_bot_blocks(text)
                 end
             end
         end
 
+        local card_count = #projects
         local repo_seen = {}
         for k in pairs(pindex) do repo_seen[k] = true end
         local function add_repo(kind, name, url)
@@ -753,7 +764,7 @@ return function(jn, common)
                               releases = true, actions = true, wiki = true, sponsors = true, discussions = true }
                 if bad[repo:lower()] then return end
             end
-            local key = name:lower()
+            local key = M.repo_key(kind, name, url)
             if repo_seen[key] then return end
             repo_seen[key] = true
             projects[#projects + 1] = { key = key, kind = kind, name = name, url = normalize_url(url) }
@@ -782,24 +793,7 @@ return function(jn, common)
                 collect_card_articles(raw)
                 if scan ~= raw then collect_card_articles(scan) end
 
-                for owner, repo in scan:gmatch("github%.com/([%w%-_%.]+)/([%w%-_%.]+)") do
-                    add_repo("github", owner .. "/" .. repo, "https://github.com/" .. owner .. "/" .. repo)
-                end
-                for sub, owner, repo in scan:gmatch("huggingface%.co/(models|datasets)/([%w%-_%.]+)/([%w%-_%.]+)") do
-                    add_repo("hf", owner .. "/" .. repo, "https://huggingface.co/" .. sub .. "/" .. owner .. "/" .. repo)
-                end
-                for owner, repo in scan:gmatch("huggingface%.co/([%w%-_%.]+)/([%w%-_%.]+)") do
-                    if owner ~= "models" and owner ~= "datasets" and owner ~= "spaces" and owner ~= "api" then
-                        add_repo("hf", owner .. "/" .. repo, "https://huggingface.co/" .. owner .. "/" .. repo)
-                    end
-                end
-                for _, host in ipairs({ "cn", "ai" }) do
-                    local pat = "modelscope%." .. host .. "/(models|datasets)/([%w%-_%.]+)/([%w%-_%.]+)"
-                    for sub, owner, repo in scan:gmatch(pat) do
-                        add_repo("ms", owner .. "/" .. repo,
-                            "https://modelscope." .. host .. "/" .. sub .. "/" .. owner .. "/" .. repo)
-                    end
-                end
+                scan_repos(scan, add_repo)
                 for _, hit in ipairs(M.extract_wx_urls_from_text(scan)) do
                     add_article(hit.url, hit.key)
                 end
@@ -838,7 +832,7 @@ return function(jn, common)
         for _, a in ipairs(articles) do
             if (a.title or "") ~= "" then with_title = with_title + 1 end
         end
-        jn.log.info(string.format("[%s] 项目水印搬运：%d 个（带图 %d 张）", common.PLUGIN_NAME, #projects, img_total))
+        jn.log.info(string.format("[%s] 项目水印搬运：%d 个（带图 %d 张）", common.PLUGIN_NAME, card_count, img_total))
         jn.log.info(string.format("[%s] 来源采集：公众号 %d（水印/卡片已有标题 %d）", common.PLUGIN_NAME, #articles, with_title))
         return projects, articles
     end

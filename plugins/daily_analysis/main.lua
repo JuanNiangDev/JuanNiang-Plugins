@@ -909,6 +909,7 @@ local function start_group_pipeline(spec, on_pipeline_done)
         end
     end
     -- 1. 查询 24h 历史消息；过滤机器人自身消息与水印卡片
+    local collected_at = os.time()
     local all_messages = fetch_group_messages(group_id, 24)
     local messages = {}
     local bot_uin = get_bot_uin()
@@ -932,6 +933,7 @@ local function start_group_pipeline(spec, on_pipeline_done)
     -- 2. 全量统计概况（不受低质过滤影响）+ CQ 展开（含转发图片与编号索引）+ 归并过滤 + 紧凑流
     local stats = analyze_statistics(messages)
     stats.started_at = report_ts
+    stats.collected_at = collected_at
     sources.reset_vision_counter()
     local expanded = 0
     local expanded_by_msg_id = {}
