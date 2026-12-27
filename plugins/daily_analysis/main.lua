@@ -925,8 +925,9 @@ local function start_group_pipeline(spec, on_pipeline_done)
     end
     local stream_messages, merged_count, filtered_count = build_stream_messages(messages)
     extend_active_watchdog()
-    jn.log.info(string.format("[%s] 语料展开：%d/%d 条消息含 CQ 码，图片描述 %d 张；复读归并：%d → %d 条；过滤低质水贴：%d 条",
-        PLUGIN_NAME, expanded, #messages, sources.vision_used(), #messages, merged_count, filtered_count))
+    local described, attempted = sources.vision_used()
+    jn.log.info(string.format("[%s] 语料展开：%d/%d 条消息含 CQ 码，图片描述成功 %d/%d 张；复读归并：%d → %d 条；过滤低质水贴：%d 条",
+        PLUGIN_NAME, expanded, #messages, described, attempted, #messages, merged_count, filtered_count))
     local chat_stream = format_chat_stream(stream_messages)
     for line in chat_stream:gmatch("[^\n]+") do
         if line:find("[转发#", 1, true) or line:find("[图#", 1, true)

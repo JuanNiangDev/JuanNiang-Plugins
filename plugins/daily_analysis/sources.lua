@@ -13,18 +13,18 @@ return function(jn, common)
     local normalize_url = common.normalize_url
     local cq_unescape = common.cq_unescape
 
-    local da_vision_used = 0
+    local da_vision_used, vision_attempts = 0, 0
     local da_image_seq = 0
     local da_forward_seq = 0
 
     function M.reset_vision_counter()
-        da_vision_used = 0
+        da_vision_used, vision_attempts = 0, 0
         da_image_seq = 0
         da_forward_seq = 0
     end
 
     function M.vision_used()
-        return da_vision_used
+        return da_vision_used, vision_attempts
     end
 
     local function html_unescape_basic(s)
@@ -172,8 +172,8 @@ return function(jn, common)
             desc = cached
         elseif da_bool("vision_describe", true)
             and jn.llm and jn.llm.vision_url
-            and da_vision_used < da_num("vision_image_limit", 30) then
-            da_vision_used = da_vision_used + 1
+            and vision_attempts < da_num("vision_image_limit", 30) then
+            vision_attempts = vision_attempts + 1
 
             local fresh = url
             if file and file ~= "" and jn.onebot11 and jn.onebot11.get_image then
@@ -187,11 +187,12 @@ return function(jn, common)
             end
 
             local ok, text, err = pcall(jn.llm.vision_url,
-                da_string("vision_provider", "wb-api-image"),
+                da_string("vision_provider", ""),
                 fresh,
                 "用一句中文描述这张图片的核心内容（画面、文字、截图主题或笑点），最多40字，只写图中明确可见的内容，不要编造",
                 { timeout = 30 })
             if ok and not err and type(text) == "string" and text ~= "" then
+                da_vision_used = da_vision_used + 1
                 desc = da_clip(text:gsub("\r", " "):gsub("\n", " "), 70)
                 jn.cache.set(key, desc, 7 * 86400)
             else

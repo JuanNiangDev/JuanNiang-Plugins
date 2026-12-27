@@ -233,7 +233,7 @@ configs:
     type: string
     label: 图片描述模型
     description: image_model Provider 名称，留空用系统当前启用的图像模型
-    default: "wb-api-image"
+    default: ""
 
   - key: vision_image_limit
     type: string
