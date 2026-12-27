@@ -148,7 +148,7 @@ configs:
   - key: report_mode
     type: string
     label: "发送模式"
-    description: "forward=整份做成一条合并转发（默认）；per_section=每个板块合成一条；per_item=每条目一条消息（会刷屏）"
+    description: "forward=小报整发、长报按内容分卡（默认）；per_section=每个板块合成一条；per_item=每条目一条消息（会刷屏）"
     default: "forward"
 
   - key: top_users_count
@@ -254,10 +254,22 @@ configs:
     description: 把被回复消息的前 140 字（含 [图#]/[转发#] 标签）作为上下文并入语料
     default: true
 
+  - key: forward_card_nodes
+    type: string
+    label: "合并转发每卡目标节点数"
+    description: "整份日报超过节点或字节预算时按板块分卡，默认 50 个节点"
+    default: "50"
+
+  - key: forward_card_bytes
+    type: string
+    label: "合并转发每卡预估文本字节数"
+    description: "默认 32000 字节，按整条内容切分，不截断单条原话"
+    default: "32000"
+
   - key: send_interval
     type: string
     label: 串行发送间隔（秒）
-    description: 拆条/降级/补图等多条连续发送之间的最小等待秒数，默认 15；0 表示不等待
+    description: 各卡片及拆分发送之间的最小等待秒数，默认 15；0 表示不等待
     default: "15"
 
   - key: backfill_on_startup
