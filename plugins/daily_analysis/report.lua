@@ -7,6 +7,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         overview = "📊 群聊概况",
         top = "🔥 发言主力军",
         topics = "🔥 今日核心话题",
+        scenes = "🎬 群聊名场面",
         quotes = "📖 群圣经 / 高光发言",
         titles = "👑 群友特色头衔 / 画像",
         critique = "🎭 聊天质量分析与人设点评",
@@ -32,6 +33,13 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                 out[#out + 1] = { key = key, title = t, cap = tonumber(cap) or 0 }
             end
         end
+        -- 旧配置已有金句但没有名场面，沿用其位置。显式 scenes||0 可关闭。
+        local at
+        for i, sec in ipairs(out) do
+            if sec.key == "scenes" then return out end
+            if sec.key == "quotes" and sec.cap ~= 0 then at = i end
+        end
+        if at then table.insert(out, at, {key = "scenes", title = SECTION_DEF.scenes, cap = 5}) end
         return out
     end
 
@@ -395,6 +403,42 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return items
     end
 
+    -- 姓名、原话和顺序全部从本次消息流回填，模型只选编号和写点评。
+    local function quote_items(candidates, messages, scene)
+        local items, seen = {}, {}
+        for _, q in ipairs(candidates or {}) do
+            local ids, used = {}, {}
+            for _, id in ipairs(q.msg_ids or {q.msg_id}) do
+                local i = tonumber(id)
+                if i and messages[i] and not used[i] then
+                    ids[#ids + 1], used[i] = i, true
+                end
+            end
+            table.sort(ids)
+            local lines, authors, count, name = {}, {}, 0, nil
+            for _, i in ipairs(ids) do
+                local m = messages[i]
+                local text = sources.quote_source_text(messages, i)
+                if text and text ~= "" then
+                    name = common.strip_wm(m.nickname or "群友")
+                    local uid = m.user_id or name
+                    if not authors[uid] then count = count + 1; authors[uid] = true end
+                    lines[#lines + 1] = scene and (name .. "：" .. text) or text
+                end
+            end
+            local body = table.concat(lines, "\n")
+            if ((scene and count >= 2) or (not scene and count == 1)) and not seen[body] then
+                seen[body] = true
+                local reason = common.strip_wm(tostring(q.reason or ""))
+                    :gsub("%[图#%d+[^%]]*%]", "该图片"):gsub("%[转发#%d+[^%]]*%]", "该聊天记录")
+                local head = scene and ("🎬 名场面 #" .. (#items + 1) .. "\n")
+                    or ("📜 金句 #" .. (#items + 1) .. " · " .. name .. "\n")
+                items[#items + 1] = head .. body .. (reason ~= "" and ("\n💡 " .. reason) or "")
+            end
+        end
+        return items
+    end
+
     local function assemble_sections(sec_configs, stats, analysis_data, group_name, group_id, dur_sec, est_tokens, model_name, messages, chat_messages, projects, news_items)
         local sections = {}
         local function emit(key, title, cap, items)
@@ -438,27 +482,10 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                     local part = (t.participants and t.participants ~= "") and ("参与者: " .. common.strip_wm(t.participants) .. "\n") or ""
                     items[#items + 1] = string.format("【%d】%s\n%s%s", idx, strip_media_tags(t.title or "核心话题"), part, strip_media_tags(t.summary or ""))
                 end
-            elseif s.key == "quotes" and type(analysis_data.golden_quotes) == "table" then
-                local seen, n = {}, 0
-                for _, q in ipairs(analysis_data.golden_quotes) do
-                    local content = common.clean_quote_text(q.content)
-                    local ref_ids = (type(q.msg_ids) == "table" and #q.msg_ids > 0) and q.msg_ids or q.msg_id
-                    local src = sources.quote_source_text(chat_messages or messages, ref_ids, q.sender)
-                    if src and #src > #content and #src >= 4 then
-                        content = common.clean_quote_text(src)
-                    end
-                    local dedup = content:gsub("%s+", "")
-                    if #content >= 4 and not seen[dedup] then
-                        seen[dedup] = true
-                        n = n + 1
-                        local rtxt = common.strip_wm(tostring(q.reason or ""))
-                            :gsub("%[图#%d+[^%]]*%]", "该图片")
-                            :gsub("%[转发#%d+[^%]]*%]", "该聊天记录")
-                        local reason = (rtxt ~= "") and ("\n💡 甄选理由: " .. rtxt) or ""
-                        local sender_txt = common.strip_wm(tostring(q.sender or "群友"))
-                        items[#items + 1] = string.format("📜 金句 #%d · %s:\n「\n%s\n」%s", n, sender_txt, content, reason)
-                    end
-                end
+            elseif s.key == "scenes" or s.key == "quotes" then
+                local scene = s.key == "scenes"
+                local candidates = analysis_data[scene and "scenes" or "golden_quotes"]
+                items = quote_items(candidates, chat_messages or messages, scene)
             elseif s.key == "titles" and type(analysis_data.user_titles) == "table" then
                 local function strip_media_tags(str)
                     local txt = common.strip_wm(tostring(str or ""))
@@ -478,6 +505,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
                 local crit = analysis_data.critique
                 if type(crit.dimensions) == "table" then
                     for _, d in ipairs(crit.dimensions) do
+                        if s.cap > 0 and #items >= s.cap then break end
                         local pct = d.percentage and (tostring(d.percentage) .. "%") or ""
                         items[#items + 1] = string.format("▪ %s [%s]\n%s",
                             strip_media_tags(d.name or "维度"), pct, strip_media_tags(d.comment or ""))
@@ -531,7 +559,17 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             if s.key == "news" and #items > 0 then
                 s.title = string.format("%s（%d条）", s.title, #items)
             end
-            emit(s.key, s.title, s.cap, items)
+            local cap = (s.key == "critique" and s.cap > 0) and -1 or s.cap
+            emit(s.key, s.title, cap, items)
+        end
+        if stats.analyzed and stats.analyzed < stats.stream_count and #sections > 0 then
+            local note = string.format("⚠️ 分片分析覆盖 %d/%d 条有效语料，未覆盖的讨论不计入内容总结。",
+                stats.analyzed, stats.stream_count)
+            if sections[1].key == "overview" then
+                sections[1].items[1] = sections[1].items[1] .. "\n" .. note
+            else
+                table.insert(sections, 1, {key = "coverage", title = "分析范围", items = {note}})
+            end
         end
         return sections
     end

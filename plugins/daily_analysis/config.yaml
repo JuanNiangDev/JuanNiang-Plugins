@@ -13,7 +13,7 @@ configs:
   - key: fallback_text_provider
     type: string
     label: "备用降级文本模型"
-    description: "主总结超时或失败时自动切换至此模型重跑（留空则仅自动缩半语料窗口重试）；支持模糊匹配服务商或模型名"
+    description: "仅重试失败的分片或汇总，保留原始范围；留空则用当前模型重试一次；支持模糊匹配服务商或模型名"
     default: ""
 
   - key: llm_timeout
@@ -25,8 +25,8 @@ configs:
   - key: fetch_limit
     type: string
     label: "单次拉取消息上限"
-    description: "每次总结最多拉取最近多少条群消息（默认 1500，按最新优先截取再按时间正序分析）"
-    default: "1500"
+    description: "每次总结最多拉取最近多少条群消息（默认 5000，按最新优先截取再按时间正序分析）"
+    default: "5000"
 
   - key: max_msg_chars
     type: string
@@ -43,7 +43,7 @@ configs:
   - key: filter_low_signal
     type: bool
     label: "过滤低质水贴（不计入 LLM 语料）"
-    description: "开启后从喂给模型的聊天流中剔除 ≤2 字短水贴、/命令与纯表情/图片占位符（统计榜单与链接采集仍保留全量）"
+    description: "开启后从喂给模型的聊天流中剔除孤立短消息、/命令与空占位符，保留引用、复读和 90 秒内的换人接话（统计榜单与链接采集仍保留全量）"
     default: true
 
   - key: map_reduce_threshold
@@ -55,8 +55,14 @@ configs:
   - key: map_chunk_chars
     type: string
     label: "分段切片目标字符数"
-    description: "开启 Map-Reduce 时每段切片的目标字符长度（默认 35000），最多切 8 段"
+    description: "开启 Map-Reduce 时每段切片的目标字符长度（默认 35000），按 UTF-8 字符计，最多 8 段；靠近边界时优先在聊天停顿处切分"
     default: "35000"
+
+  - key: map_context
+    type: string
+    label: "前后参考消息数"
+    description: "每片前后各带多少条只读上下文，默认各 12 条；0 关闭相邻重叠，仍保留跨片回复"
+    default: "12"
 
   - key: map_resplit_count
     type: string
@@ -107,7 +113,7 @@ configs:
   - key: use_bot_persona
     type: string
     label: "使用Bot人设总结"
-    description: "是否使用Bot自身人格设定进行总结与点评：deep(深度还原Bot人设口癖与性格)、mild(温和幽默调侃)、none(纯客观中立不带人设)"
+    description: "是否使用Bot自身人格设定进行总结与点评：deep(成稿点评自然使用人设口吻)、mild(温和幽默调侃)、none(纯客观中立不带人设)"
     default: "deep"
 
   - key: filter_bot_messages
@@ -154,11 +160,12 @@ configs:
   - key: sections
     type: list
     label: "板块：顺序 | 标题 | 条数上限"
-    description: "每行 key|标题|上限。key 可取 overview/top/topics/quotes/titles/critique/projects/ai_monitor/news/stats；上限 0 关闭该板块，-1 不限；行的先后即发送顺序"
+    description: "每行 key|标题|上限。key 可取 overview/top/topics/scenes/quotes/titles/critique/projects/ai_monitor/news/stats；上限 0 关闭该板块，-1 不限；行的先后即发送顺序；critique 上限只计维度，总评独立保留"
     default:
       - "overview|📊 群聊概况|1"
       - "top|🔥 发言主力军|1"
       - "topics|🔥 今日核心话题|8"
+      - "scenes|🎬 群聊名场面|5"
       - "quotes|📖 群圣经 / 高光发言|6"
       - "titles|👑 群友特色头衔 / 画像|5"
       - "critique|🎭 聊天质量分析与人设点评|4"

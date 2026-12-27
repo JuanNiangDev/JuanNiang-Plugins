@@ -843,61 +843,13 @@ return function(jn, common)
         return projects, articles
     end
 
-    local function sender_matches(actual_nick, expected_sender)
-        local e = strip_wm(tostring(expected_sender or "")):gsub("%s+", ""):lower()
-        if e == "" then return true end
-        local a = strip_wm(tostring(actual_nick or "")):gsub("%s+", ""):lower()
-        if a == "" then return true end
-        return a == e or a:find(e, 1, true) ~= nil or e:find(a, 1, true) ~= nil
-    end
-
-    function M.quote_source_text(messages, msg_id_or_ids, expected_sender)
-        if type(messages) ~= "table" then return nil end
-
-        local function extract_single(idx, check_sender)
-            local row = messages[idx]
-            if type(row) ~= "table" then return nil, nil end
-            local m = row._source_msg or row
-            if check_sender and not sender_matches(m.nickname or row.nickname, expected_sender) then
-                return nil, nil
-            end
-            local uid = m.user_id ~= nil and tostring(m.user_id) or nil
-            local raw = tostring(m.raw_message or "")
-            local fid = raw:match("%[CQ:forward,id=([^,%]]+)%]")
-                or tostring(m.content or ""):match("%[CQ:forward,id=([^,%]]+)%]")
-            if fid then
-                raw = M.da_forward_text(fid, true, 0, false)
-            else
-                raw = tostring(m.content or "")
-            end
-            local text = clean_quote_text(raw)
-            if text == "" then return nil, uid end
-            return text, uid
-        end
-
-        if type(msg_id_or_ids) == "table" then
-            local parts, seen_idx, base_uid = {}, {}, nil
-            for _, raw_id in ipairs(msg_id_or_ids) do
-                local idx = tonumber(raw_id)
-                if idx and not seen_idx[idx] then
-                    seen_idx[idx] = true
-                    local txt, uid = extract_single(idx, #parts == 0)
-                    if txt then
-                        if not base_uid then base_uid = uid end
-                        if not base_uid or not uid or uid == base_uid then
-                            parts[#parts + 1] = txt
-                        end
-                    end
-                end
-            end
-            if #parts == 0 then return nil end
-            return table.concat(parts, "\n")
-        end
-
-        local idx = tonumber(msg_id_or_ids)
-        if not idx then return nil end
-        local txt = extract_single(idx, true)
-        return txt
+    -- 转发内的发言、图片描述和被引用原文都不属于发送者。
+    function M.quote_source_text(messages, idx)
+        local row = messages[idx]
+        local m = row._source_msg or row
+        local body = m.raw_message
+        if not body or body == "" then body = m.content end
+        return clean_quote_text(body)
     end
 
     return M

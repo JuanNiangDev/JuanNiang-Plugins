@@ -455,10 +455,11 @@ end
 -- ============================================================================
 local function fetch_group_messages(group_id, hours)
     hours = hours or 24
-    local limit = common.da_num("fetch_limit", 1500)
+    local limit = common.da_num("fetch_limit", 5000)
     if limit < 100 then limit = 100 end
     local sql = [[
-        SELECT id, user_id, nickname, content, raw_message, message_id, created_at FROM (
+        SELECT id, user_id, nickname, content, raw_message, message_id, created_at,
+               EXTRACT(EPOCH FROM created_at)::bigint AS epoch_seconds FROM (
             SELECT id, user_id, nickname, content, raw_message, message_id, created_at
             FROM ]] .. TABLE_MESSAGES .. [[
             WHERE group_id = ?
@@ -539,7 +540,7 @@ local function norm_repeat_key(s)
     return s
 end
 
-local function is_low_signal_content(content)
+local function is_low_signal_content(content, is_response)
     local s = tostring(content or "")
     if s == "" then return true end
     -- 含链接、合并转发、分享卡片、图像识别描述一律保留
@@ -561,7 +562,7 @@ local function is_low_signal_content(content)
     if core == "" then return true end
     local raw_trim = s:gsub("【回复.-」】", ""):gsub("^%s+", "")
     if raw_trim:find("^/%S+") then return true end
-    return common.utf8_len(core) <= 2
+    return not is_response and common.utf8_len(core) <= 2
 end
 
 local function build_stream_messages(messages)
@@ -580,6 +581,8 @@ local function build_stream_messages(messages)
             local last = runs[#runs]
             if key ~= "" and last and last.key == key then
                 last.count = last.count + 1
+                last.ids = last.ids or {}
+                last.ids[#last.ids + 1] = tostring(m.message_id)
                 local uid = tostring(m.user_id or "")
                 if not last.user_seen[uid] then
                     last.user_seen[uid] = true
@@ -599,8 +602,13 @@ local function build_stream_messages(messages)
         end
     end
 
-    local all_items, kept = {}, {}
-    for _, r in ipairs(runs) do
+    local all_items, kept, referenced = {}, {}, {}
+    local expand_reply = common.da_bool("expand_reply", true)
+    for _, m in ipairs(messages) do
+        local id = tostring(m.raw_message or ""):match("%[CQ:reply,id=(%-?%d+)")
+        if id then referenced[id] = true end
+    end
+    for i, r in ipairs(runs) do
         local m = r.first
         local msg_limit = max_chars
         if tostring(m.raw_message or ""):find("[CQ:forward,", 1, true) then
@@ -620,7 +628,14 @@ local function build_stream_messages(messages)
                     table.concat(preview, "、"), suffix, #r.user_names, r.count)
             end
         end
+        local ts = tonumber(m.epoch_seconds)
+        local prev = runs[i - 1] and runs[i - 1].first
+        local gap = ts and prev and tonumber(prev.epoch_seconds) and ts - tonumber(prev.epoch_seconds)
+        local reply = tostring(m.raw_message or ""):match("%[CQ:reply,id=(%-?%d+)")
+        local response = reply or referenced[tostring(m.message_id)] or r.count > 1
+            or (gap and gap <= 90 and prev.user_id ~= m.user_id)
         local item = {
+            ts = ts, reply_id = expand_reply and reply, merged_ids = r.ids,
             id = m.id,
             user_id = m.user_id,
             nickname = m.nickname,
@@ -630,18 +645,23 @@ local function build_stream_messages(messages)
             _source_msg = m,
         }
         all_items[#all_items + 1] = item
-        if not filter_low or not is_low_signal_content(content) then
+        if not filter_low or not is_low_signal_content(content, response) then
             kept[#kept + 1] = item
         end
     end
     -- 若几乎全为短消息导致过滤后不足 3 条，回退保留归并结果
     if #kept < 3 and #all_items >= 3 then
-        return all_items, #runs, 0
+        kept = all_items
+    end
+    local by_id = {}
+    for idx, m in ipairs(kept) do
+        m.reply_idx = by_id[m.reply_id]
+        by_id[tostring(m._source_msg.message_id)] = idx
+        for _, id in ipairs(m.merged_ids or {}) do by_id[id] = idx end
     end
     return kept, #runs, (#all_items - #kept)
 end
 
-local format_chat_stream = common.format_chat_stream
 
 -- ============================================================================
 -- 6. LLM 提示词封装（由 prompts.lua 实现）
@@ -928,14 +948,6 @@ local function start_group_pipeline(spec, on_pipeline_done)
     local described, attempted = sources.vision_used()
     jn.log.info(string.format("[%s] 语料展开：%d/%d 条消息含 CQ 码，图片描述成功 %d/%d 张；复读归并：%d → %d 条；过滤低质水贴：%d 条",
         PLUGIN_NAME, expanded, #messages, described, attempted, #messages, merged_count, filtered_count))
-    local chat_stream = format_chat_stream(stream_messages)
-    for line in chat_stream:gmatch("[^\n]+") do
-        if line:find("[转发#", 1, true) or line:find("[图#", 1, true)
-            or line:find("【合并转发", 1, true) or line:find("【图片：", 1, true) then
-            jn.log.info("[" .. PLUGIN_NAME .. "] 展开样例: " .. common.clip(line, 400))
-        end
-    end
-    stats.total_chars = #chat_stream
 
     -- 2.5 预提取开源项目/公众号
     local precollected, pending_wx, news_cap = nil, {}, 0
