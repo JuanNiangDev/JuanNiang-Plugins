@@ -108,7 +108,7 @@ configs:
   - key: status_sources
     type: list
     label: 故障与恢复信源
-    description: "每行 解析器|状态产品键|显示名|地址。支持 statuspage_json、status_rss、deepseek_entireweb、grok_statusgator。可在 JSON 地址后追加 |同站组件摘要地址。"
+    description: "每行 解析器|状态产品键|显示名|地址。支持 statuspage_json、status_rss、deepseek_entireweb、grok_statusgator。可在 JSON 地址后追加 |同站组件摘要地址。解析器加 fallback: 前缀表示同产品的备用源，按填入顺序接替。"
     default: []
 
   - key: extra_rss_feeds

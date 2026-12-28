@@ -348,8 +348,11 @@ return function(jn, common)
             end
             return false
         end
+        local last_status = {}
         local function add(key, index, kind, token, name, url, summary)
             local status = key == "status_sources"
+            local fallback = status and kind:match("^fallback:(.+)$")
+            kind = fallback or kind
             local valid = status and status_kinds or reset_kinds
             local product = common.norm_product(token)
             local wildcard = token == "*" and not status and kind ~= "x_rss" and kind ~= "whenreset_rss"
@@ -369,12 +372,24 @@ return function(jn, common)
             end
             if not selected(kind, product) then return end
             local id = kind .. ":" .. (product or "*") .. ":" .. common.fnv1a_hex(url)
+            if fallback and not last_status[product] then
+                errors[#errors + 1] = key .. " 第 " .. index .. " 行备用源缺少同产品主源"
+                return
+            end
             if seen[id] then return end
             seen[id] = true
-            list[#list + 1] = {
+            local src = {
                 id = id, kind = kind, product = product, name = name, url = url,
                 summary_url = summary, proxy = proxy_for(url, product, kind),
             }
+            if fallback then
+                local previous = last_status[product]
+                src.id = previous.id
+                previous.fallback = src
+            else
+                list[#list + 1] = src
+            end
+            if status then last_status[product] = src end
         end
         local function read_list(key)
             for i, line in ipairs(common.cfg_list(key)) do

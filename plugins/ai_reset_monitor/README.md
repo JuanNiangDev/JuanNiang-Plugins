@@ -83,7 +83,17 @@ status_rss|deepseek_status|DeepSeek Status|https://status.deepseek.com/history.r
 
 - `statuspage_json` 按事故读取阶段、影响和组件变化。若源提供组件 ID，可在行尾追加 `|同站组件摘要地址`，仅补充该事故关联的组件。没有关联组件时不请求摘要。
 - `status_rss` 读取故障订阅和同站 `/incidents/` 详情。也可选用 `https://status.openai.com/feed.rss` 或 `https://status.claude.com/history.rss`。同一服务建议只选一种接口，避免不同格式的事故标识导致重复通知。
-- 以下为第三方监测，可按需另选。每一行都是独立来源。未填写时不会自动访问它们。
+- 想在主源请求或解析失败时切换到备用源，可在同产品主源后添加带 `fallback:` 前缀的行。多个备用源依次尝试，每轮从主源开始。主源返回正常时不会请求备用地址。主备共用冷启动基线。
+
+```text
+statuspage_json|openai_status|OpenAI Status|https://status.openai.com/api/v2/incidents.json
+fallback:status_rss|openai_status|OpenAI RSS|https://status.openai.com/feed.rss
+status_rss|deepseek_status|DeepSeek Status|https://status.deepseek.com/history.rss
+fallback:status_rss|deepseek_status|DeepSeek RSS|https://status.deepseek.com/feed.rss
+fallback:deepseek_entireweb|deepseek_status|Entireweb|https://www.entireweb.com/zh-cn/status/deepseek
+```
+
+以下为第三方监测，可按需另选。未加前缀时每一行都是独立来源。未填写时不会自动访问它们。
 
 ```text
 deepseek_entireweb|deepseek_status|Entireweb|https://www.entireweb.com/zh-cn/status/deepseek

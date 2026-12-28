@@ -841,10 +841,31 @@ local function apply_feeds(batch)
     end
 end
 
+local function submit_feed(batch, request)
+    local first = request.sources[1]
+    local id, err = jn.http.get_async(first.url, {
+        proxy = first.proxy, headers = { ["User-Agent"] = common.UA },
+        ctx = { batch_id = batch.id, stage = "feed", request = request },
+    })
+    if not id or id == 0 then return false, err end
+    batch.pending_http = batch.pending_http + 1
+    return true
+end
+
 local function accept_feed(batch, src, body, reason)
     local ok, items = false, reason
     if body then
         ok, items = pcall(sources.extract_candidates, src, body, batch.needed_products, batch.fetch_all)
+    end
+    while not ok and src.fallback do
+        local next_src = src.fallback
+        next_src.index = src.index
+        local notice = src.name .. " 请求或解析失败，改用 " .. next_src.name
+        batch.diagnostics[#batch.diagnostics + 1] = "↪ " .. notice
+        jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. notice)
+        local submitted, err = submit_feed(batch, { sources = { next_src } })
+        if submitted then return end
+        src, items = next_src, err
     end
     if not ok then
         batch.fail_sources = batch.fail_sources + 1
@@ -875,7 +896,7 @@ local function request_feeds(batch, list)
             request.key = "wr:snapshot:" .. common.fnv1a_hex(src.url)
         end
     end
-    for url, request in pairs(requests) do
+    for _, request in pairs(requests) do
         local key = request.key
         local old = key and (snapshots[key] or (jn.cache and jn.cache.get(key)))
         if old and old.until_ts > os.time() then
@@ -883,14 +904,8 @@ local function request_feeds(batch, list)
                 accept_feed(batch, src, old.body, old.reason)
             end
         else
-            local id, err = jn.http.get_async(url, {
-                proxy = request.sources[1].proxy,
-                headers = { ["User-Agent"] = common.UA },
-                ctx = { batch_id = batch.id, stage = "feed", request = request },
-            })
-            if id and id ~= 0 then
-                batch.pending_http = batch.pending_http + 1
-            else
+            local submitted, err = submit_feed(batch, request)
+            if not submitted then
                 for _, src in ipairs(request.sources) do accept_feed(batch, src, nil, err) end
             end
         end
