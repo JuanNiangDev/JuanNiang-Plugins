@@ -323,7 +323,7 @@ return function(jn)
 
             formatted[#formatted + 1] = string.format(
                 '[#%d %s] %s: %s',
-                start_idx + idx - 1, time_str, name, body
+                start_idx + idx - 1, time_str, name, (msg.reply_idx and ("↩#" .. msg.reply_idx .. " ") or "") .. body
             )
         end
         return M.safe_concat(formatted, "\n")

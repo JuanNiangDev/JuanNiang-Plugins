@@ -32,9 +32,8 @@ return function(jn, common, sources)
     end
 
     local function fetch_hf(r, proxy)
-        local is_ds = r.url:find("/datasets/", 1, true) ~= nil
-        local api = is_ds and ("https://huggingface.co/api/datasets/" .. r.name)
-            or ("https://huggingface.co/api/models/" .. r.name)
+        local sub = r.url:match("huggingface%.co/(datasets)/") or r.url:match("huggingface%.co/(spaces)/") or "models"
+        local api = "https://huggingface.co/api/" .. sub .. "/" .. r.name
         local res, herr = jn.http.get(api, proxy)
         if res and res.status == 404 then
             r.invalid = true
@@ -72,98 +71,60 @@ return function(jn, common, sources)
         return "", ""
     end
 
-    -- 优先从本群数据库历史带水印卡片或 repo-intro 持久化表中恢复完整介绍，避免大群刷屏丢失后降级
-    local function find_db_bot_repo(r, group_id)
-        if not (jn.database and jn.database.query and sources and sources.parse_bot_blocks) then
-            return nil
-        end
-        local gid = tonumber(group_id) or 0
-        local rkey = tostring(r.key or ""):lower()
-
-        -- 1) 先在本群（若未传 group_id 则全表兼容）消息表中查找带水印的 repo-intro 卡片
-        local ok, rows
-        if gid > 0 then
-            ok, rows = pcall(jn.database.query, [[
-                SELECT raw_message FROM ]] .. common.TABLE_MESSAGES .. [[
-                WHERE group_id = ? AND LOWER(raw_message) LIKE ?
-                ORDER BY created_at DESC, id DESC
-                LIMIT 12
-            ]], { gid, "%" .. rkey .. "%" })
-        else
-            ok, rows = pcall(jn.database.query, [[
-                SELECT raw_message FROM ]] .. common.TABLE_MESSAGES .. [[
-                WHERE LOWER(raw_message) LIKE ?
-                ORDER BY created_at DESC, id DESC
-                LIMIT 12
-            ]], { "%" .. rkey .. "%" })
-        end
-        if ok and type(rows) == "table" then
-            local best = nil
-            for _, row in ipairs(rows) do
-                if type(row) == "table" and type(row.raw_message) == "string" then
-                    for _, b in ipairs(sources.parse_bot_blocks(row.raw_message)) do
-                        if b.kind == "repo" and b.text and b.text ~= ""
-                            and tostring(b.name or ""):lower() == rkey then
-                            if not best or #b.text > #best.text then
-                                best = b
-                            end
-                        end
-                    end
-                end
-            end
-            if best then return best end
-        end
-
-        -- 2) 本群消息未留存（如大群刷屏超 200 条历史窗口）时，回退查 repo-intro 共享持久化表（优先当前群）
-        local ok_hist, hrows = pcall(jn.database.query, [[
-            SELECT group_id, card_text, images_json, title, desc_cn, summary, url
+    -- 直接收录本群日报窗口内已发送的卡片。更早的卡片只补同群再次分享的裸链。
+    local function restore_cards(repos, group_id, until_ts)
+        local rows, err = jn.database.query([[
+            SELECT repo_key, kind, name, url, card_text, images_json,
+                   created_at >= to_timestamp(?) - INTERVAL '24 hours' AS in_window
             FROM pluggin_repo_intro_history
-            WHERE repo_key = ? AND created_at >= NOW() - INTERVAL '7 days'
-            ORDER BY CASE WHEN group_id = ? THEN 0 ELSE 1 END, created_at DESC, id DESC
-            LIMIT 1
-        ]], { rkey, gid })
-        if ok_hist and type(hrows) == "table" and type(hrows[1]) == "table" then
-            local h = hrows[1]
-            local card_text = common.strip_wm(tostring(h.card_text or ""))
-            local summary = common.strip_wm(tostring(h.summary or h.desc_cn or ""))
-            local title = common.strip_wm(tostring(h.title or ""))
-            if card_text ~= "" or summary ~= "" then
-                local imgs = {}
-                if common.da_bool("send_project_images", false)
-                    and type(h.images_json) == "string" and h.images_json ~= "" and jn.json and jn.json.decode then
-                    local okd, decoded = pcall(jn.json.decode, h.images_json)
-                    if okd and type(decoded) == "table" then imgs = decoded end
+            WHERE group_id = ? AND card_text <> ''
+              AND created_at BETWEEN to_timestamp(?) - INTERVAL '7 days' AND to_timestamp(?)
+            ORDER BY created_at, id
+        ]], {until_ts, group_id, until_ts, until_ts})
+        if err then
+            jn.log.warn("[daily_analysis] 无法读取本群 repo-intro 历史，使用消息中的卡片：" .. tostring(err))
+            return
+        end
+        local by_key, cards, restored = {}, {}, {}
+        for _, r in ipairs(repos) do by_key[r.key] = r end
+        for _, h in ipairs(rows or {}) do
+            local key = sources.repo_key(h.kind, h.repo_key, h.url)
+            local match = by_key[key]
+            if h.in_window or (match and not match.text) then
+                local images = {}
+                if common.da_bool("send_project_images", false) and h.images_json ~= "" then
+                    images = jn.json.decode(h.images_json) or {}
                 end
-                return {
-                    kind = "repo",
-                    name = r.name,
-                    text = card_text ~= "" and card_text or nil,
-                    images = imgs,
-                    title = title,
-                    desc_cn = common.strip_wm(tostring(h.desc_cn or "")),
-                    summary = summary,
-                }
+                local text = common.strip_wm(h.card_text)
+                if h.in_window then
+                    cards[#cards + 1] = {key = key, name = h.name, kind = h.kind, url = h.url,
+                        text = text, images = images}
+                    restored[key] = true
+                else
+                    match.text, match.images = text, images
+                end
             end
         end
-        return nil
+        for _, r in ipairs(repos) do
+            if not restored[r.key] then cards[#cards + 1] = r end
+        end
+        for i, r in ipairs(cards) do repos[i] = r end
+        jn.log.info(string.format("[%s] 本群历史补入后共 %d 个项目", common.PLUGIN_NAME, #repos))
     end
 
-    -- 对群内无水印的开源项目裸链：优先复用历史 repo-intro 完整卡片，否则仅拉取平台官方 API 介绍
     local function enrich_one(r, group_id)
-        local db_block = find_db_bot_repo(r, group_id)
-        if db_block then
-            r.text = db_block.text
-            r.images = db_block.images or {}
-            r.summary = db_block.summary or ""
-            r.title = db_block.title or ""
-            if not r.text and (db_block.title ~= "" or db_block.desc_cn ~= "" or db_block.summary ~= "") then
-                r.ri = {
-                    title = db_block.title or "",
-                    desc_cn = db_block.desc_cn or "",
-                    summary = db_block.summary or "",
-                }
+        local rows = jn.database.query([[
+            SELECT raw_message FROM ]] .. common.TABLE_MESSAGES .. [[
+            WHERE group_id = ? AND LOWER(raw_message) LIKE ?
+            ORDER BY created_at DESC, id DESC LIMIT 12
+        ]], {group_id, "%" .. r.name:lower() .. "%"})
+        for _, row in ipairs(rows or {}) do
+            for _, b in ipairs(sources.parse_bot_blocks(row.raw_message)) do
+                if b.kind == "repo" and sources.repo_key(b.repo_kind, b.name, b.url) == r.key then
+                    r.text, r.images = b.text, b.images
+                    return
+                end
             end
-            return
         end
 
         local cache_key = "repoinfo:meta:v6:" .. r.key
@@ -197,8 +158,8 @@ return function(jn, common, sources)
         jn.cache.set(cache_key, { summary = summary, invalid = false }, summary ~= "" and 604800 or 86400)
     end
 
-    function M.enrich_repos(repos, group_id)
-        if not repos or #repos == 0 then return end
+    function M.enrich_repos(repos, group_id, until_ts)
+        if group_id then restore_cards(repos, group_id, until_ts or os.time()) end
         for _, r in ipairs(repos) do
             if not r.text and (r.summary or "") == "" then
                 pcall(enrich_one, r, group_id)
@@ -206,8 +167,8 @@ return function(jn, common, sources)
         end
     end
 
-    function M.enrich_repos_async(repos, on_done, group_id)
-        M.enrich_repos(repos, group_id)
+    function M.enrich_repos_async(repos, on_done, group_id, until_ts)
+        M.enrich_repos(repos, group_id, until_ts)
         if on_done then on_done() end
     end
 

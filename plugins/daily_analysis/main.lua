@@ -455,10 +455,11 @@ end
 -- ============================================================================
 local function fetch_group_messages(group_id, hours)
     hours = hours or 24
-    local limit = common.da_num("fetch_limit", 1500)
+    local limit = common.da_num("fetch_limit", 5000)
     if limit < 100 then limit = 100 end
     local sql = [[
-        SELECT id, user_id, nickname, content, raw_message, message_id, created_at FROM (
+        SELECT id, user_id, nickname, content, raw_message, message_id, created_at,
+               EXTRACT(EPOCH FROM created_at)::bigint AS epoch_seconds FROM (
             SELECT id, user_id, nickname, content, raw_message, message_id, created_at
             FROM ]] .. TABLE_MESSAGES .. [[
             WHERE group_id = ?
@@ -539,7 +540,7 @@ local function norm_repeat_key(s)
     return s
 end
 
-local function is_low_signal_content(content)
+local function is_low_signal_content(content, is_response)
     local s = tostring(content or "")
     if s == "" then return true end
     -- 含链接、合并转发、分享卡片、图像识别描述一律保留
@@ -561,7 +562,7 @@ local function is_low_signal_content(content)
     if core == "" then return true end
     local raw_trim = s:gsub("【回复.-」】", ""):gsub("^%s+", "")
     if raw_trim:find("^/%S+") then return true end
-    return common.utf8_len(core) <= 2
+    return not is_response and common.utf8_len(core) <= 2
 end
 
 local function build_stream_messages(messages)
@@ -580,6 +581,8 @@ local function build_stream_messages(messages)
             local last = runs[#runs]
             if key ~= "" and last and last.key == key then
                 last.count = last.count + 1
+                last.ids = last.ids or {}
+                last.ids[#last.ids + 1] = tostring(m.message_id)
                 local uid = tostring(m.user_id or "")
                 if not last.user_seen[uid] then
                     last.user_seen[uid] = true
@@ -599,8 +602,13 @@ local function build_stream_messages(messages)
         end
     end
 
-    local all_items, kept = {}, {}
-    for _, r in ipairs(runs) do
+    local all_items, kept, referenced = {}, {}, {}
+    local expand_reply = common.da_bool("expand_reply", true)
+    for _, m in ipairs(messages) do
+        local id = tostring(m.raw_message or ""):match("%[CQ:reply,id=(%-?%d+)")
+        if id then referenced[id] = true end
+    end
+    for i, r in ipairs(runs) do
         local m = r.first
         local msg_limit = max_chars
         if tostring(m.raw_message or ""):find("[CQ:forward,", 1, true) then
@@ -620,7 +628,14 @@ local function build_stream_messages(messages)
                     table.concat(preview, "、"), suffix, #r.user_names, r.count)
             end
         end
+        local ts = tonumber(m.epoch_seconds)
+        local prev = runs[i - 1] and runs[i - 1].first
+        local gap = ts and prev and tonumber(prev.epoch_seconds) and ts - tonumber(prev.epoch_seconds)
+        local reply = tostring(m.raw_message or ""):match("%[CQ:reply,id=(%-?%d+)")
+        local response = reply or referenced[tostring(m.message_id)] or r.count > 1
+            or (gap and gap <= 90 and prev.user_id ~= m.user_id)
         local item = {
+            ts = ts, reply_id = expand_reply and reply, merged_ids = r.ids,
             id = m.id,
             user_id = m.user_id,
             nickname = m.nickname,
@@ -630,18 +645,23 @@ local function build_stream_messages(messages)
             _source_msg = m,
         }
         all_items[#all_items + 1] = item
-        if not filter_low or not is_low_signal_content(content) then
+        if not filter_low or not is_low_signal_content(content, response) then
             kept[#kept + 1] = item
         end
     end
     -- 若几乎全为短消息导致过滤后不足 3 条，回退保留归并结果
     if #kept < 3 and #all_items >= 3 then
-        return all_items, #runs, 0
+        kept = all_items
+    end
+    local by_id = {}
+    for idx, m in ipairs(kept) do
+        m.reply_idx = by_id[m.reply_id]
+        by_id[tostring(m._source_msg.message_id)] = idx
+        for _, id in ipairs(m.merged_ids or {}) do by_id[id] = idx end
     end
     return kept, #runs, (#all_items - #kept)
 end
 
-local format_chat_stream = common.format_chat_stream
 
 -- ============================================================================
 -- 6. LLM 提示词封装（由 prompts.lua 实现）
@@ -844,6 +864,7 @@ local function force_release_active_group(reason)
     state.active_deadline = 0
     release_provider_slot()
     common.clear_pending_chats()
+    report.cancel_send()
 end
 
 local function start_group_pipeline(spec, on_pipeline_done)
@@ -888,6 +909,7 @@ local function start_group_pipeline(spec, on_pipeline_done)
         end
     end
     -- 1. 查询 24h 历史消息；过滤机器人自身消息与水印卡片
+    local collected_at = os.time()
     local all_messages = fetch_group_messages(group_id, 24)
     local messages = {}
     local bot_uin = get_bot_uin()
@@ -911,6 +933,7 @@ local function start_group_pipeline(spec, on_pipeline_done)
     -- 2. 全量统计概况（不受低质过滤影响）+ CQ 展开（含转发图片与编号索引）+ 归并过滤 + 紧凑流
     local stats = analyze_statistics(messages)
     stats.started_at = report_ts
+    stats.collected_at = collected_at
     sources.reset_vision_counter()
     local expanded = 0
     local expanded_by_msg_id = {}
@@ -925,16 +948,9 @@ local function start_group_pipeline(spec, on_pipeline_done)
     end
     local stream_messages, merged_count, filtered_count = build_stream_messages(messages)
     extend_active_watchdog()
-    jn.log.info(string.format("[%s] 语料展开：%d/%d 条消息含 CQ 码，图片描述 %d 张；复读归并：%d → %d 条；过滤低质水贴：%d 条",
-        PLUGIN_NAME, expanded, #messages, sources.vision_used(), #messages, merged_count, filtered_count))
-    local chat_stream = format_chat_stream(stream_messages)
-    for line in chat_stream:gmatch("[^\n]+") do
-        if line:find("[转发#", 1, true) or line:find("[图#", 1, true)
-            or line:find("【合并转发", 1, true) or line:find("【图片：", 1, true) then
-            jn.log.info("[" .. PLUGIN_NAME .. "] 展开样例: " .. common.clip(line, 400))
-        end
-    end
-    stats.total_chars = #chat_stream
+    local described, attempted = sources.vision_used()
+    jn.log.info(string.format("[%s] 语料展开：%d/%d 条消息含 CQ 码，图片描述成功 %d/%d 张；复读归并：%d → %d 条；过滤低质水贴：%d 条",
+        PLUGIN_NAME, expanded, #messages, described, attempted, #messages, merged_count, filtered_count))
 
     -- 2.5 预提取开源项目/公众号
     local precollected, pending_wx, news_cap = nil, {}, 0
@@ -1003,25 +1019,24 @@ local function start_group_pipeline(spec, on_pipeline_done)
                             end
                         end
                         local target_type = resolved_private and "private" or "group"
-                        local sent, nodes = report.send_report(sections, target_type, dest_id)
-                        if not sent or sent == 0 then
-                            jn.log.error(string.format("[%s] 日报发送失败或内容为空 (target=%s:%d)", PLUGIN_NAME, target_type, dest_id))
-                            complete(false, "发送失败")
-                            return
-                        end
-
-                        -- 仅定时正式任务成功发回本群后才写入今日已完成（任何手动触发/补发/私聊测试均不阻断当晚定时发报；失败更不写入）
-                        if (not force) and dest_id == group_id and not resolved_private then
-                            mark_group_done(group_id, cur_date)
-                        end
-                        local mode = common.da_string("report_mode", "forward")
-                        if mode == "" then mode = "forward" end
-                        jn.log.info(string.format("[%s] 群 %d 日报已发送到 %s:%d（模式=%s，板块 %d 个，发送 %d 次 / 节点 %d）",
-                            PLUGIN_NAME, group_id, target_type, dest_id, mode, #sections, sent, nodes))
-
-                        pcall(report.persist_report, group_id, dest_id, sections, mode, nodes, cur_date)
-                        prune_expired_messages()
-                        complete(true, nil)
+                        release_provider_slot()
+                        report.send_report(sections, target_type, dest_id, function(sent, nodes, failed)
+                            if sent == 0 or failed > 0 then
+                                jn.log.error(string.format("[%s] 群 %d 日报未完成：成功 %d 次，未确认 %d 次",
+                                    PLUGIN_NAME, group_id, sent, failed))
+                                complete(false, "日报未完整发送")
+                                return
+                            end
+                            if not force and dest_id == group_id and not resolved_private then
+                                mark_group_done(group_id, cur_date)
+                            end
+                            local mode = common.da_string("report_mode", "forward")
+                            jn.log.info(string.format("[%s] 群 %d 日报已发送到 %s:%d（模式=%s，板块 %d 个，发送 %d 次 / 节点 %d）",
+                                PLUGIN_NAME, group_id, target_type, dest_id, mode, #sections, sent, nodes))
+                            report.persist_report(group_id, dest_id, sections, mode, nodes, cur_date)
+                            prune_expired_messages()
+                            complete(true, nil)
+                        end)
                     end
                 )
             end)
@@ -1129,8 +1144,6 @@ end
 
 local function enqueue_groups(specs)
     if type(specs) ~= "table" or #specs == 0 then return end
-    -- 报告生成前兜底补全一次断线漏收消息，保证随后分片语料完整
-    pcall(backfill_target_groups, true, specs)
     state.group_queue = state.group_queue or {}
     state.queued_gids = state.queued_gids or {}
     state.is_analyzing = state.is_analyzing or {}
@@ -1138,7 +1151,10 @@ local function enqueue_groups(specs)
     local gids, valid_specs = {}, {}
     for _, sp in ipairs(specs) do
         local gid = tonumber(sp.group_id)
-        if gid and not state.is_analyzing[gid] and not state.queued_gids[gid] then
+        local date = sp.report_date or os.date("%Y-%m-%d", sp.report_ts or os.time())
+        if gid and not sp.force and is_group_done_today(gid, date) then
+            jn.log.info(string.format("[%s] 群 %d 今日已完成，跳过补库和调度", PLUGIN_NAME, gid))
+        elseif gid and not state.is_analyzing[gid] and not state.queued_gids[gid] then
             sp.group_id = gid
             gids[#gids + 1] = gid
             valid_specs[#valid_specs + 1] = sp
@@ -1147,6 +1163,7 @@ local function enqueue_groups(specs)
         end
     end
     if #valid_specs == 0 then return end
+    pcall(backfill_target_groups, true, valid_specs)
 
     -- 小群优先：消息少的群先分析先发，不被超活跃大群拖死
     local counts = query_group_counts_24h(gids)
@@ -1315,7 +1332,7 @@ function on_timer_response(req_id, ctx, result, err)
     elseif ctx.action == "da_group_pump" then
         pcall(pump_group_queue)
     elseif ctx.action == "report_send_pump" then
-        pcall(report.pump_send_queue)
+        report.pump_send_queue(ctx.seq)
     elseif ctx.action == "da_wx_timeout" then
         local job = state.wx_jobs and state.wx_jobs[ctx.job_id]
         if job and not job.done then
