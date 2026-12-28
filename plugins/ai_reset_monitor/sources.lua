@@ -10,9 +10,15 @@ return function(jn, common)
         "重置", "额度", "限额", "重置卡", "翻倍", "补偿", "恢复",
     }
 
-    function M.looks_like_reset_tweet(text)
+    local function has_word(text, word)
+        return (" " .. text .. " "):find("[^%a]" .. word .. "[^%a]") ~= nil
+    end
+
+    function M.looks_like_reset_tweet(text, allow_short)
         local low = tostring(text or ""):lower()
         if low == "" then return false end
+        if allow_short and #low <= 300 and (has_word(low, "done") or low:find("rolled out", 1, true)
+            or low:find("已完成", 1, true) or low:find("搞定", 1, true)) then return true end
         for _, kw in ipairs(RESET_KEYWORDS) do
             if low:find(kw:lower(), 1, false) then
                 return true
@@ -53,9 +59,9 @@ return function(jn, common)
 
     local function impact_badge(impact)
         local low = tostring(impact or ""):lower()
-        if low == "critical" then return "Critical"
-        elseif low == "major" then return "Major"
-        elseif low == "minor" then return "Minor"
+        if low == "critical" then return "严重"
+        elseif low == "major" then return "重大"
+        elseif low == "minor" then return "轻微"
         end
         return ""
     end
@@ -63,7 +69,7 @@ return function(jn, common)
     local function stage_cn_short(s, is_resolved)
         if is_resolved then return "已恢复" end
         local low = tostring(s or ""):lower()
-        if low:find("resolved", 1, true) or low:find("postmortem", 1, true) then return "已恢复"
+        if low:find("postmortem", 1, true) then return "已恢复"
         elseif low:find("monitoring", 1, true) then return "修复监控中"
         elseif low:find("identified", 1, true) then return "已定位原因"
         elseif low:find("investigating", 1, true) then return "排查中"
@@ -102,21 +108,16 @@ return function(jn, common)
         return table.concat(parts, " ｜ ")
     end
 
-    function M.parse_summary_components(body)
+    function M.parse_summary_components(body, affected)
         local ok, data = pcall(jn.json.decode, body)
         if not (ok and type(data) == "table" and type(data.components) == "table") then
             return nil
         end
-        local unhealthy = {}
+        local matched = {}
         for _, c in ipairs(data.components) do
-            if type(c) == "table" and c.status and tostring(c.status):lower() ~= "operational" then
-                unhealthy[#unhealthy + 1] = c
-            end
+            if c.id and affected[c.id] then matched[#matched + 1] = c end
         end
-        if #unhealthy > 0 then
-            return M.format_status_components(unhealthy, 6)
-        end
-        return nil
+        if #matched > 0 then return M.format_status_components(matched, 6) end
     end
 
     -- ----------------------------------------------------------------
@@ -124,7 +125,7 @@ return function(jn, common)
     -- ----------------------------------------------------------------
     local function normalize_stage_label(s)
         local low = tostring(s or ""):lower()
-        if low:find("resolved", 1, true) or low:find("已解决", 1, true) or low:find("已恢复", 1, true) then
+        if has_word(low, "resolved") or low:find("已解决", 1, true) or low:find("已恢复", 1, true) then
             return "Resolved(已恢复)"
         elseif low:find("monitoring", 1, true) or low:find("监控", 1, true) or low:find("观察", 1, true) then
             return "Monitoring(观察中)"
@@ -318,7 +319,7 @@ return function(jn, common)
 
     local function proxy_for(url, product, kind)
         local host = url:match("^https?://([^/:]+)") or ""
-        local octet = tonumber(host:match("^172%.(%d+)%."))
+        local octet = tonumber(host:match("^172%.(%d+)%.") or "")
         if not host:find(".", 1, true) or host:match("^127%.") or host:match("^10%.")
             or host:match("^192%.168%.") or (octet and octet >= 16 and octet <= 31) then
             return ""
@@ -335,7 +336,7 @@ return function(jn, common)
         end
         local function selected(kind, product)
             if product then return need(product) end
-            if kind == "agy_json" then return need("antigravity") end
+            if kind == "agy_json" then return need("antigravity") == true end
             if kind == "whenreset_json" then
                 for _, p in pairs(whenreset_products) do
                     if need(p) then return true end
@@ -359,6 +360,11 @@ return function(jn, common)
                 or (kind == "deepseek_entireweb" and product ~= "deepseek_status")
                 or (kind == "grok_statusgator" and product ~= "grok_status") then
                 errors[#errors + 1] = key .. " 第 " .. index .. " 行配置无效"
+                return
+            end
+            if kind == "whenreset_json" and product and not (product == "codex" or product == "claude"
+                or product == "antigravity" or product == "grok") then
+                errors[#errors + 1] = key .. " 第 " .. index .. " 行产品不在此接口覆盖范围内"
                 return
             end
             if not selected(kind, product) then return end
@@ -499,7 +505,7 @@ return function(jn, common)
 
     local function infer_status_stage(text)
         local low = tostring(text or ""):lower()
-        if low:find("resolved", 1, true) or low:find("已恢复", 1, true) then
+        if (has_word(low, "resolved") and not low:find("not resolved", 1, true)) or low:find("已恢复", 1, true) then
             return "status_resolved", false
         end
         local is_major = low:find("major outage", 1, true) ~= nil
@@ -523,7 +529,11 @@ return function(jn, common)
             local data = jn.json.decode(body)
             assert(data and type(data.events) == "table", "缺少 events")
             local kinds = { reset = "direct_reset", card = "banked_reset" }
-            local scopes = { all = "全部用户", paid = "付费用户" }
+            local scopes = {
+                all = "全部用户", paid = "付费用户", affected = "受影响用户",
+                plus_pro_business = "Plus、Pro 和 Business", max = "Max",
+            }
+            local by_post = {}
             candidates.item_count = #data.events
             for _, ev in ipairs(data.events) do
                 local prod = whenreset_products[ev.provider]
@@ -540,10 +550,10 @@ return function(jn, common)
                     xid = xid or post.postId
                     local title = common.PRODUCT_LABELS[prod] .. (ev.type == "card" and " 发放重置卡" or " 额度已重置")
                     local reason = type(ev.reasonNote) == "table" and ev.reasonNote["zh-CN"] or nil
-                    local scope = scopes[ev.scope] or (ev.scope ~= "unspecified" and ev.scope or "")
+                    local scope = scopes[ev.scope] or ""
                     local key = "wr-event:" .. tostring(ev.id)
-                    candidates[#candidates + 1] = {
-                        event_key = xid and ("x:" .. xid) or key, provider_key = key,
+                    local cand = {
+                        event_key = key, provider_key = key,
                         product = prod, event_kind = kind, is_major = ev.scope == "all" or ev.scope == "paid",
                         source_name = src.name, source_author = post.account,
                         source_url = xurl or post.url or origin(src.url), x_status_id = xid,
@@ -551,6 +561,17 @@ return function(jn, common)
                         scope = scope, announced_ts = ts, time_label = "生效",
                         preverified_structured = true, is_curated_reset = true, localized = true,
                     }
+                    -- 同一帖可能被多轮重置引用。仅让最接近发帖时间的一轮与原帖共用去重键。
+                    if xid and post.role ~= "pre" then
+                        local prev = by_post[xid]
+                        local at = common.parse_timestamp(post.at) or ts
+                        if not prev or math.abs(ts - at) < math.abs(prev.announced_ts - at) then
+                            if prev then prev.event_key = prev.provider_key end
+                            cand.event_key = "x:" .. xid
+                            by_post[xid] = cand
+                        end
+                    end
+                    candidates[#candidates + 1] = cand
                 end
             end
             return candidates
@@ -561,20 +582,29 @@ return function(jn, common)
             assert(data and type(data.data) == "table", "缺少 data")
             local function push(node, scheduled)
                 if type(node) ~= "table" then return end
-                local post = node.source or {}
+                local post = node.source or (node.sources or {})[1] or {}
                 local xid, xurl = M.extract_x_status_id(post.url)
                 local id = tostring(node.id or "")
-                local ts = common.parse_timestamp(node.announced_at or node.scheduled_for or "") or 0
+                local ts = common.parse_timestamp(node.announced_at or post.posted_at or node.scheduled_for or "") or 0
                 local text = common.trim(node.text)
                 if text == "" and not scheduled then return end
                 local kind = scheduled and "scheduled_reset" or "direct_reset"
+                local scheduled_ts = scheduled and common.parse_timestamp(node.scheduled_for)
+                if scheduled_ts then text = text .. "\n预计生效：" .. common.format_cst(scheduled_ts) end
+                local echoes = {}
+                for _, ref in ipairs(node.sources or {}) do
+                    local ref_id = M.extract_x_status_id(ref.url)
+                    if ref.role == "echo" and ref_id and ref_id ~= xid then
+                        echoes[#echoes + 1] = "x:" .. ref_id
+                    end
+                end
                 local author = post.author or (xurl or ""):match("com/([%w_]+)/status/")
                 local homepage = ((data.meta or {}).attribution or ""):match("https?://[%w%.%-]+")
                 candidates[#candidates + 1] = {
-                    event_key = xid and ("x:" .. xid) or ("agy:" .. kind .. ":" .. (id ~= "" and id or ts)),
-                    product = "antigravity", event_kind = kind, is_major = not scheduled,
+                    event_key = (xid and not scheduled) and ("x:" .. xid) or ("agy:" .. kind .. ":" .. (id ~= "" and id or ts)),
+                    product = "antigravity", event_kind = kind, is_major = not scheduled and node.kind == "everyone",
                     source_name = src.name, source_home = homepage or origin(src.url),
-                    source_author = author, source_url = xurl or post.url or origin(src.url),
+                    source_author = author, source_url = xurl or post.url or origin(src.url), echoes = echoes,
                     x_status_id = xid,
                     title = scheduled and "Antigravity 额度重置预告" or "Antigravity 额度重置",
                     raw_text = text, announced_ts = ts,
@@ -700,7 +730,7 @@ return function(jn, common)
                 source_url = src.url,
                 title = unhealthy and "Grok 服务状态异常（StatusGator 监测）" or "Grok 服务已恢复正常（StatusGator 监测）",
                 raw_text = string.format(
-                    "Grok 官方状态监测=%s；检测描述=%s%s%s；过去24小时用户异常报告=%d",
+                    "Grok 第三方状态监测=%s；检测描述=%s%s%s；过去24小时用户异常报告=%d",
                     unhealthy and "异常/中断" or "运行正常",
                     checked_at ~= "" and checked_at or "未知时间",
                     checked_age ~= "" and ("（" .. checked_age .. "）") or "",
@@ -739,10 +769,11 @@ return function(jn, common)
                     local imp_lbl = impact_badge(impact)
 
                     -- 当前受影响组件快照与确定性签名
-                    local comp_sig_parts = {}
+                    local comp_sig_parts, affected = {}, {}
                     local inc_comps = type(inc.components) == "table" and inc.components or {}
                     for _, c in ipairs(inc_comps) do
                         if type(c) == "table" and c.name then
+                            if c.id then affected[c.id] = true end
                             comp_sig_parts[#comp_sig_parts + 1] = tostring(c.name) .. ":" .. tostring(c.status or "")
                         end
                     end
@@ -778,6 +809,7 @@ return function(jn, common)
                         if type(u.affected_components) == "table" then
                             for _, ac in ipairs(u.affected_components) do
                                 if type(ac) == "table" and ac.name then
+                                    if ac.code then affected[ac.code] = true end
                                     local cn = short_comp_name(ac.name)
                                     local os_raw = tostring(ac.old_status or "")
                                     local ns_raw = tostring(ac.new_status or "")
@@ -804,7 +836,18 @@ return function(jn, common)
                     local inc_sig = common.fnv1a_hex(src.product .. "|" .. (inc_id ~= "" and inc_id or clean_link))
                     local inc_phase = (st_kind == "status_resolved") and "resolved" or "incident"
 
-                    local has_summary_lookup = (src.summary_url ~= nil and src.summary_url ~= "")
+                    local has_summary_lookup = src.summary_url ~= nil and next(affected) ~= nil
+                    -- 同一事故关闭后可能重新打开，第二次恢复要单独通知。
+                    local closed = false
+                    for _, entry in ipairs(asc) do
+                        local stage = entry.u.status
+                        if stage == "resolved" or stage == "postmortem" then
+                            closed = true
+                        elseif closed and (stage == "investigating" or stage == "identified" or stage == "monitoring") then
+                            inc_sig = inc_sig .. ":" .. tostring(entry.ts)
+                            closed = false
+                        end
+                    end
                     candidates[#candidates + 1] = {
                         event_key = "st:" .. src.product .. ":" .. state_sig,
                         incident_notify_key = "stinc:" .. src.product .. ":" .. inc_phase .. ":" .. inc_sig,
@@ -820,7 +863,7 @@ return function(jn, common)
                         title = tostring(inc.name or ""),
                         raw_text = tostring(inc.name or "") .. "\n" .. common.trim(common.clean_html(latest_u.body or "")),
                         timeline_text = table.concat(tl_lines, "\n"),
-                        needs_status_lookup = has_summary_lookup,
+                        affected = affected, needs_status_lookup = has_summary_lookup,
                         status_detail_url = has_summary_lookup and src.summary_url or nil,
                         status_is_summary_json = has_summary_lookup,
                         status_proxy = src.proxy or "",
@@ -886,7 +929,9 @@ return function(jn, common)
                         clean_link = scheme .. rest:gsub("//+", "/")
                     end
                     local combined = it.title .. "\n" .. it.desc
-                    local st_kind, is_maj = infer_status_stage(combined)
+                    local latest_text = it.desc:match("^([^\n]+)") or it.title
+                    if normalize_stage_label(latest_text) == "Update" then latest_text = it.title end
+                    local st_kind, is_maj = infer_status_stage(latest_text)
                     local desc_norm = common.trim(tostring(it.desc or ""):gsub("%s+", " "))
                     -- 同一故障每次阶段推进（Investigating→Identified→Monitoring→Resolved）都有新 pubDate / 新 description
                     local stage_sig = common.fnv1a_hex((it.guid or it.link) .. "|" .. it.pub_raw .. "|" .. common.clip(desc_norm, 160))
@@ -907,7 +952,7 @@ return function(jn, common)
                         event_key = "st:" .. src.product .. ":" .. stage_sig,
                         incident_notify_key = "stinc:" .. src.product .. ":" .. inc_phase .. ":" .. inc_sig,
                         resolved_once_key = (st_kind == "status_resolved") and ("stres:" .. src.product .. ":" .. inc_sig) or nil,
-                        stage_label = stage_cn_short(combined, st_kind == "status_resolved"),
+                        stage_label = stage_cn_short(latest_text, st_kind == "status_resolved"),
                         product = src.product,
                         event_kind = st_kind,
                         is_major = is_maj,
@@ -927,11 +972,11 @@ return function(jn, common)
             else
                 local combined = it.title == it.desc and it.title or (it.title .. "\n" .. it.desc)
                 local is_x = src.kind == "x_rss"
-                if (not is_x and src.product) or M.looks_like_reset_tweet(combined) then
+                if (not is_x and src.product) or M.looks_like_reset_tweet(combined, is_x) then
                     local xid = it.x_status_id
-                    local ref = it.guid ~= "" and it.guid or (it.pub_raw .. "|" .. combined)
+                    local ref = it.link ~= "" and it.link or (it.guid ~= "" and (src.id .. "|" .. it.guid) or (it.pub_raw .. "|" .. combined))
                     candidates[#candidates + 1] = {
-                        event_key = xid and ("x:" .. xid) or ("rss:" .. common.fnv1a_hex(src.url .. "|" .. ref)),
+                        event_key = xid and ("x:" .. xid) or ("rss:" .. common.fnv1a_hex((src.product or "*") .. "|" .. ref)),
                         product = src.product, source_name = src.name,
                         source_url = it.x_status_url or it.link, x_status_id = xid,
                         title = common.clip(it.title ~= "" and it.title or combined, 120),

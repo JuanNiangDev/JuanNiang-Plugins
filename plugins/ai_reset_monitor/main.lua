@@ -305,10 +305,11 @@ local submit_candidate_to_llm
 
 local function attach_lookback_context(cand, lookback_sec, now_ts)
     if not cand.product or cand.product == "" then return end
-    local is_status = (cand.event_kind == "status_incident" or cand.event_kind == "status_resolved")
-    -- 重置类动态常出现“昨日发预告、今日发简短确认”，上下文需至少回溯 72 小时（最多 5 条）
-    local ctx_sec = is_status and lookback_sec or math.max(lookback_sec, 72 * 3600)
-    local recent = store.recent_for_product(cand.product, ctx_sec, now_ts, is_status and 8 or 5)
+    -- 状态只使用事故自身时间线，禁止把同一服务的其他事件带入摘要。
+    if cand.event_kind == "status_incident" or cand.event_kind == "status_resolved" then return end
+    local ctx_sec = math.max(lookback_sec, 72 * 3600)
+    local until_ts = (cand.announced_ts or 0) > 0 and cand.announced_ts or now_ts
+    local recent = store.recent_for_product(cand.product, ctx_sec, until_ts, 5)
     if not recent or #recent == 0 then return end
     local lines = {}
     for _, r in ipairs(recent) do
@@ -328,9 +329,7 @@ local function attach_lookback_context(cand, lookback_sec, now_ts)
         end
     end
     if #lines > 0 then
-        cand.lookback_label = is_status
-            and string.format("最近 %d 分钟同产品已有记录", math.floor(ctx_sec / 60))
-            or "近期(72小时内)同产品已确认记录（用于关联此前的重置预告与上下文）"
+        cand.lookback_label = "此前同产品记录，仅用于核对预告与完成回复"
         cand.lookback_context = table.concat(lines, "\n")
     end
 end
@@ -341,8 +340,7 @@ local function enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
         attach_lookback_context(cand, lookback_sec, now_ts)
     end
     if cand.needs_status_lookup and cand.status_detail_url then
-        batch.pending_http = batch.pending_http + 1
-        jn.http.get_async(cand.status_detail_url, {
+        local id = jn.http.get_async(cand.status_detail_url, {
             proxy = cand.status_proxy or "",
             headers = {
                 ["User-Agent"] = common.UA,
@@ -350,9 +348,12 @@ local function enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
             },
             ctx = { batch_id = batch.id, stage = "verify_status", cand = cand, lookback_sec = lookback_sec },
         })
-    else
-        submit_candidate_to_llm(batch, cand)
+        if id and id ~= 0 then
+            batch.pending_http = batch.pending_http + 1
+            return
+        end
     end
+    submit_candidate_to_llm(batch, cand)
 end
 
 local function finish_batch_if_ready(batch)
@@ -698,10 +699,13 @@ local function process_source_candidates(batch, src, candidates)
 
     local function mark_batch_seen(cand)
         batch.seen_in_batch[cand.event_key] = true
+        if cand.provider_key then batch.seen_in_batch[cand.provider_key] = true end
+        for _, key in ipairs(cand.echoes or {}) do batch.seen_in_batch[key] = true end
     end
 
     for _, cand in ipairs(candidates) do
         local dup_in_batch = batch.seen_in_batch[cand.event_key]
+            or (cand.provider_key and batch.seen_in_batch[cand.provider_key])
         if dup_in_batch then
             batch.duplicate_count = batch.duplicate_count + 1
             -- 同轮若 X 原帖已触发检验、结构化聚合源后到，保留后者作为首判 unrelated 的同轮复核兜底
@@ -815,7 +819,24 @@ local function apply_feeds(batch)
         if a.priority ~= b.priority then return a.priority > b.priority end
         return a.index < b.index
     end)
+    -- 已订阅原帖与结构化来源同时命中时才补充正文，不再发起额外回源请求。
+    local originals = {}
     for _, feed in ipairs(batch.feeds) do
+        if feed.src.kind == "x_rss" then
+            for _, item in ipairs(feed.items) do
+                if item.x_status_id then originals[item.event_key] = item end
+            end
+        end
+    end
+    for _, feed in ipairs(batch.feeds) do
+        for _, item in ipairs(feed.items) do
+            local post = originals[item.event_key]
+            if item.is_curated_reset and post and item.product == post.product
+                and item.raw_text ~= post.raw_text then
+                item.raw_text = item.raw_text .. "\n对应原帖：" .. post.raw_text
+                item.localized = false
+            end
+        end
         process_source_candidates(batch, feed.src, feed.items)
     end
 end
@@ -1027,12 +1048,8 @@ function on_http_response(req_id, ctx, result, err)
         local cand = ctx.cand
         if ok_resp then
             if cand.status_is_summary_json then
-                local comp_sum = sources.parse_summary_components(body)
-                if comp_sum and comp_sum ~= "" then
-                    cand.components_summary = comp_sum
-                elseif cand.event_kind == "status_resolved" and (cand.components_summary or "") == "" then
-                    cand.components_summary = "全组件当前 ✅运行正常"
-                end
+                local comp_sum = sources.parse_summary_components(body, cand.affected)
+                if comp_sum then cand.components_summary = comp_sum end
             else
                 local ref_ts = (cand.announced_ts and cand.announced_ts > 0) and cand.announced_ts or os.time()
                 local timeline = sources.extract_status_timeline(body, cand.desc_raw, ref_ts, ctx.lookback_sec or 3600)
@@ -1100,14 +1117,7 @@ function on_chat_response(req_id, content, err)
             cand.objective_summary = parsed.objective_summary
             cand.persona_comment = parsed.persona_comment
             dispatch_event_to_groups(batch, cand)
-        elseif cand.is_state_probe and cand.preverified_structured then
-            -- 探针已由确定性状态机确认切换（故障/恢复），若 LLM 误拒则自动降级为确定性中文播报，防止状态卡死
-            finalize_llm_fallback(batch, cand)
-        elseif cand.preverified_structured and cand.is_curated_reset
-            and (cand.event_kind == "direct_reset" or cand.event_kind == "banked_reset")
-            and enabled_event_kinds()[cand.event_kind] then
-            jn.log.warn(string.format("[%s] 聚合源已明确标注重置(%s/%s)，LLM 误拒后启用确定性播报兜底",
-                common.PLUGIN_NAME, tostring(cand.product), tostring(cand.event_kind)))
+        elseif cand.preverified_structured then
             finalize_llm_fallback(batch, cand)
         else
             local rescue = (not batch.is_manual) and batch.curated_fallbacks and batch.curated_fallbacks[cand.event_key]

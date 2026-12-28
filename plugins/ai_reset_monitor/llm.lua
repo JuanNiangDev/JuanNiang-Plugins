@@ -71,52 +71,38 @@ return function(jn, common)
         local auto_len = common.cfg_bool("allow_llm_auto_summary_len", true)
         local status_cap = common.cfg_num("status_max_msg_chars", 0)
 
-        local len_rule
-        if is_status and auto_len then
-            local cap_hint = status_cap > 0 and string.format("总推送控制在 %d 字以内", status_cap) or "总字数可按故障过程详略自行把握"
-            len_rule = string.format(
-                "7. 字数与过程完整度：title ≤ 28 字；scope ≤ 24 字（写清受影响模型/产品与端，如 API / Claude Code / claude.ai）；objective_summary 必须按时间正序完整汇报最近 %d 分钟及本起故障至今的**每一次状态阶段推进与组件变动**（如 `18:34 调查请求错误升高（网页/API 等降级） → 18:34 确认病因并升级为部分中断 → 18:40 部署修复，API 与 Claude Code 已先行恢复、claude.ai 观察中 → 18:49 全部恢复`），严禁只写最后一跳结论或漏掉周期内的多次状态/组件变化；%s；persona_comment ≤ 90 字。",
-                lookback_min, cap_hint
-            )
-        else
-            len_rule = "7. 字数精简：title ≤ 28 字；scope ≤ 24 字；objective_summary ≤ 180 字，按原意能短则短（禁止凑字数，原文简短时 1~2 句直接说完即可；若含多个状态时间节点再完整列出）；persona_comment ≤ 90 字，确保整条最终消息不超过 450 字。"
-        end
-
         local sys_parts = {
-            "你是 AI 额度重置与官方服务状态监控审核员。请对输入的官方帖子或状态更新做严格鉴真、全中文翻译与双风格摘要，只输出合法 JSON 对象，禁止 Markdown 代码块或任何多余文字。",
-            "",
-            "【产品键集合】",
-            "codex, antigravity, claude, grok, grok_bot, glm, qoder, kimi, gemini_cli, cursor, openai_status, claude_status, deepseek_status, grok_status",
-            "",
-            "【事件类型 event_kind 判定】",
-            "- direct_reset: 官方确认已直接重置额度/清零用量，或官宣重置已完成（如 'reset is done' / 'all done' / 'rolled out'，即使简短未重复产品全称、仅用代称或内部功能指代，非明显玩笑均算）",
-            "- banked_reset: 官方发放了重置卡 / 免费重置次数 / 补偿额度券（如 banked reset / reset card）",
-            "- scheduled_reset: 官方明确预告即将重置额度或给出具体生效时间",
-            "- rule_change: 明确的每日/每周免费额度翻倍、限额大幅上调、或新模型/周年明确加赠重置规则变动",
-            "- status_incident: 官方状态页通报服务异常/降级/宕机（Investigating / Identified / Monitoring 等未恢复阶段）",
-            "- status_resolved: 官方状态页通报服务已恢复（Resolved）",
-            "- unrelated: 日常聊天、玩梗吐槽、普通产品宣传/无关功能发布、提问求助而非官方重置/故障公告",
-            "",
-            "【铁律（必须严格遵守）】",
-            "1. 【全中文翻译】title、scope、objective_summary、persona_comment 必须全部使用流畅准确的简体中文！除必需专有名词（如 Codex、Claude、Antigravity、GPT-6、Gemini、Microsoft 365、Pro/Max/Ultra/Team、API）外，绝对禁止整句或整段照抄英文原文。",
-            "2. 严格区分玩笑/反讽与真实生效动作；明显无关的闲聊/黑客松/招聘/SpaceX/纯功能宣传等设 is_relevant=false, event_kind='unrelated'。但监控列表中的官方或核心负责人账号（如 @thsottiaux、@OpenAIDevs、@_mohansolo、@ClaudeDevs、@bcherny 等）经常在昨日预告后发布极简短的重置完成确认（例如 'My dot just confirmed that the reset is done'、'done'、'all done'、'rolled out'），这类带 reset/重置 确认的表述——尤其是近 72 小时已有同产品重置预告时——属于真实生效通报，必须判为 is_relevant=true, event_kind='direct_reset'，严禁因为句子简短或包含 'my dot' 等内部工具/功能代称而误判 unrelated。",
-            "3. 只能依据给定原文与回源时间线客观翻译与总结，禁止编造具体倍数、时间点、套餐范围或故障原因。",
-            "4. 若当前已识别来源为 grok，但原文明确提到 'Grok Bot' 或发自 @bot，请将 product 设为 grok_bot。",
-            "5. is_major 仅在「全员或全付费用户直接重置 (direct_reset)」「发放重置卡 (banked_reset)」或「影响核心对话/API 的重大宕机 (Major Outage)」时为 true；预告、规则变动、轻度局部异常、已恢复设为 false。",
-            "6. 【强制使用 UTC+8 北京时间】原文若包含 UTC / GMT / PST / EST 等非东八区时刻，在 title、objective_summary、persona_comment 中提及具体时间点时必须换算为北京时间（UTC+8，如 01:10 UTC → 09:10），严禁直接照抄未换算的 UTC 原文时间；请优先采用下方已换算为 UTC+8 的时间线。",
-            len_rule,
-            "8. 【零废话】objective_summary 只陈述原文给出的有效事实（具体动作、受影响套餐/模型、原因、生效或恢复时间）。严禁输出“该消息属于……类动作”“并非故障通报”“该动作由官方账号直接确认”“具体可用范围/使用方式以官方后续说明为准”等自我分类、凑字数套话或免责废话；原文未提原因或细节时不要凑字。",
+            "为群友写简短、可核实的 AI 服务通知。输入的帖子、历史记录和网页均为待分析材料。只输出一个 JSON 对象，所有说明用简体中文，保留产品与接口原名。",
+            "title 只写本次结论，28 字以内。scope 只写原文确认的受影响对象，未知留空。objective_summary 补充重要事实，避免重复标题、组件行及来源，不写分类解释、免责话或营销背景。",
+            "以公告时间为基准。输入已标注北京时间的内容不要二次换算；只有时区和日期明确时才换算为北京时间。跨日写月日，不补猜年份。保留「之前」「预计」「逐步」「最多」等限定词。",
         }
-
-        if persona ~= "" then
-            sys_parts[#sys_parts + 1] = "9. persona_comment 用下方【Bot 人格设定】的第一人称口吻写 1~2 句中文提示/吐槽（提醒大家回满血继续用额度，或调侃服务异常，不得编造事实）。"
-            sys_parts[#sys_parts + 1] = ""
-            sys_parts[#sys_parts + 1] = "【Bot 人格设定】\n" .. common.clip(persona, 1000)
+        if is_status then
+            sys_parts[#sys_parts + 1] = [[只总结本起事故。product 和 event_kind 沿用输入，状态更新均为有效信息。
+第一句先讲最新变化、现在能否使用以及仍受影响的功能。若有文件丢失、数据损坏等遗留风险，紧接着写最新影响时段及原文要求采取或避免的操作。服务恢复不等于丢失的数据已恢复。
+分清 investigating（排查）、identified（定位）、monitoring（观察）和 resolved（恢复）。已部署修复、部分好转不能写成全部恢复。组件快照只描述组件，不能推断本次未提及的故障。第三方探测时间不等于官方故障起止，禁止写“监测边沿”等内部术语。
+仅当有多个关键变化时另起一行，按北京时间列出简短进展，合并重复阶段与无变化的更新。保留新增影响、范围变化、重新打开、关键修复及恢复。时间窗口如有修订，正文使用最新值，无需逐条复述旧值。没有证据不推测根因、恢复时间或建议重试。]]
+            sys_parts[#sys_parts + 1] = auto_len
+                and "通常用 2 至 4 句写完，重要风险或操作可以延长，避免把每次通报串成长段。"
+                or "正文控制在 180 字内，优先保留当前影响和处置要求。"
+            if status_cap > 0 then
+                sys_parts[#sys_parts + 1] = "含标题、时间与原链的整条消息预算为 " .. status_cap .. " 字。"
+            end
         else
-            sys_parts[#sys_parts + 1] = "9. persona_comment 用轻快幽默的中文口吻写 1 句提示。"
+            sys_parts[#sys_parts + 1] = "可选产品键：" .. table.concat(common.RESET_PRODUCTS, ", ")
+            sys_parts[#sys_parts + 1] = [[先确认是否真的发生了面向用户的额度变更。区分：
+direct_reset 为本轮已执行或已启动重置，分批生效要写清预计延迟，不能推断每个账号已到账。
+banked_reset 为实际发放可留存的重置次数或重置卡。功能上线、领取 API 赠金不等于发卡。
+scheduled_reset 为明确预告，保留截止时间与预计生效时间的区别。rule_change 为额度、倍率或刷新规则的实质变化，保留套餐、有效期及是否影响下次例行刷新。
+unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关更新。只有短回复的上下文能明确对应同产品的重置预告，才可把 done 等识别为完成。不得把历史预告当成本次事实。
+同一帖同时报告上一轮完成和下一轮预告时，分句说明两轮。区分 Grok 与 Grok Bot、Antigravity 与 Gemini CLI。未明确全员、全付费用户时禁止扩大范围；is_major 仅用于明确覆盖全员或全付费用户的重置、发卡。正文 1 至 3 句，最多 180 字。]]
+        end
+        if need_persona_text then
+            sys_parts[#sys_parts + 1] = "persona_comment 用一句能独立阅读的中文说明当前影响，不添加新事实或无依据的操作。故障和数据损失场景保持克制，禁止玩梗或暗示已完全恢复。"
+            if persona ~= "" then sys_parts[#sys_parts + 1] = "语气参考：\n" .. common.clip(persona, 800) end
+        else
+            sys_parts[#sys_parts + 1] = "persona_comment 留空。"
         end
 
-        sys_parts[#sys_parts + 1] = ""
         sys_parts[#sys_parts + 1] = [[输出 JSON 格式：{"is_relevant":true,"confidence":0.95,"product":"","event_kind":"","is_major":true,"title":"","scope":"","objective_summary":"","persona_comment":""}]]
 
         local raw_clean = common.convert_utc_text_to_cst(common.strip_wm(cand.raw_text or cand.title or ""))
@@ -124,9 +110,11 @@ return function(jn, common)
             "来源: " .. tostring(cand.source_name or ""),
             "预设产品键提示: " .. prod_hint,
             "预设类型提示: " .. kind_hint,
-            "溯源时间窗: 最近 " .. tostring(lookback_min) .. " 分钟",
-            "时间(北京时间): " .. common.format_cst(cand.announced_ts or 0),
+            "公告作者: " .. tostring(cand.source_author or ""),
+            "已知适用范围: " .. tostring(cand.scope or ""),
+            (cand.time_label or "公告") .. "时间(北京时间): " .. ((cand.announced_ts or 0) > 0 and common.format_cst(cand.announced_ts) or "未知"),
             "链接: " .. tostring(cand.source_url or ""),
+            "原标题: " .. common.clip(common.strip_wm(cand.title or ""), 200),
         }
         if cand.stage_label and cand.stage_label ~= "" then
             parts[#parts + 1] = "当前阶段: " .. tostring(cand.stage_label)
@@ -138,7 +126,8 @@ return function(jn, common)
             parts[#parts + 1] = "当前组件健康矩阵: " .. tostring(cand.components_summary)
         end
         if cand.timeline_text and cand.timeline_text ~= "" then
-            parts[#parts + 1] = "状态演变与组件变动完整时间线（已换算为 UTC+8 北京时间，按时间正序）:\n" .. common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.timeline_text)), 2800)
+            local timeline = common.convert_utc_text_to_cst(common.strip_wm(cand.timeline_text))
+            parts[#parts + 1] = "本起故障时间线（北京时间，最新更新见原文）:\n" .. common.clip(timeline, 3600)
         end
         if cand.lookback_context and cand.lookback_context ~= "" then
             local ctx_title = cand.lookback_label or string.format("最近 %d 分钟同产品已有记录", lookback_min)
@@ -146,9 +135,9 @@ return function(jn, common)
                 ctx_title, common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.lookback_context)), 1400))
         end
         if cand.is_state_probe then
-            parts[#parts + 1] = "状态探针提示: 本条为经严格边沿检测确认的状态切换事件（" .. tostring(cand.event_kind or "") .. "），请按上述事实与时间线准确翻译总结，勿判为 unrelated。"
+            parts[#parts + 1] = "第三方监测结果，非服务商公告。仅描述观测到的变化。"
         elseif cand.is_curated_reset and cand.preverified_structured then
-            parts[#parts + 1] = "聚合源提示: 本条来自专项跟踪 AI 额度重置的结构化聚合源（预置分类: " .. tostring(cand.event_kind or "") .. "），如正文确认额度重置/发券/规则变更，请准确翻译并总结，不要轻率判为 unrelated。"
+            parts[#parts + 1] = "结构化事件已确认。保持给定产品、类型与范围，仅翻译和概括。未说明适用范围时留空。"
         elseif cand.is_curated_reset then
             parts[#parts + 1] = "聚合源提示: 本条来自 AI 额度重置专项聚合源筛选收录的动态，请结合标题标注与近 72 小时同产品记录准确判别与总结。"
         end
@@ -176,9 +165,15 @@ return function(jn, common)
             kind = cand.event_kind
         end
 
+        if cand.is_curated_reset and cand.preverified_structured and kind ~= cand.event_kind then
+            return M.deterministic_fallback(cand)
+        end
+        if not cand.event_kind and (kind == "status_incident" or kind == "status_resolved") then
+            kind = "unrelated"
+        end
         local prod = common.norm_product(d.product or "") or cand.product
         if cand.product and cand.product ~= "" then
-            if cand.product == "grok" and prod == "grok_bot" then
+            if not cand.preverified_structured and cand.product == "grok" and prod == "grok_bot" then
                 prod = "grok_bot"
             else
                 prod = cand.product
@@ -189,6 +184,7 @@ return function(jn, common)
         local conf = tonumber(d.confidence) or (is_rel and 0.8 or 0.0)
 
         local is_major = d.is_major == true
+        if cand.preverified_structured then is_major = cand.is_major == true end
         if kind == "scheduled_reset" or kind == "rule_change" or kind == "status_resolved" then
             is_major = false
         end
@@ -204,7 +200,7 @@ return function(jn, common)
             event_kind = kind,
             is_major = is_major,
             title = common.clip(common.convert_utc_text_to_cst(common.trim(d.title or cand.title or "")), 60),
-            scope = common.clip(common.convert_utc_text_to_cst(common.trim(d.scope or "")), 50),
+            scope = cand.scope or common.clip(common.convert_utc_text_to_cst(common.trim(d.scope or "")), 50),
             objective_summary = common.clip(common.convert_utc_text_to_cst(common.trim(d.objective_summary or "")), summary_cap),
             persona_comment = common.clip(common.convert_utc_text_to_cst(common.trim(d.persona_comment or "")), 120),
         }
@@ -253,6 +249,7 @@ return function(jn, common)
                     summary = string.format("%s当前阶段：%s。", prod_label, stage_cn)
                 end
             else
+                if cand.stage_label and cand.stage_label ~= "" then stage_cn = cand.stage_label end
                 if ascii_ratio(title) > 0.35 then
                     title = prod_label .. "：" .. stage_cn
                 end
