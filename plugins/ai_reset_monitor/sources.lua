@@ -319,6 +319,9 @@ return function(jn, common)
 
     local function proxy_for(url, product, kind)
         local host = url:match("^https?://([^/:]+)") or ""
+        for _, direct in ipairs(common.cfg_list("direct_hosts")) do
+            if host:lower() == direct:lower() then return "" end
+        end
         local octet = tonumber(host:match("^172%.(%d+)%.") or "")
         if not host:find(".", 1, true) or host:match("^127%.") or host:match("^10%.")
             or host:match("^192%.168%.") or (octet and octet >= 16 and octet <= 31) then

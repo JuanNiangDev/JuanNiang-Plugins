@@ -130,6 +130,7 @@ grok_statusgator|grok_status|StatusGator|https://statusgator.com/services/grok
 | `lookback_minutes` | 默认回看 60 分钟。重置短回复可参考此前 72 小时的同产品记录，故障仅使用自身时间线。 |
 | `quiet_hours` | 北京时间静默区间，如 `01:00-07:30`，结束后补发。 |
 | `foreign_proxy` / `cn_proxy` | 外部信源与 DeepSeek 状态页的代理，留空直连。 |
+| `direct_hosts` | 需要跳过代理的域名，每行一个，按完整主机名匹配，如 `status.openai.com`。 |
 | `text_provider_id` / `fallback_provider_id` | 主、备文本模型。未指定主模型时使用当前激活模型。非结构化公告需要模型判断。 |
 | `llm_min_interval` / `llm_timeout` / `llm_confidence_min` | 模型请求间隔、超时秒数和置信度门槛。 |
 | `max_msg_chars` / `status_max_msg_chars` / `allow_llm_auto_summary_len` | 重置与故障消息的字数预算及状态摘要长度控制。保留完整署名和链接，短预算下可能超出。 |

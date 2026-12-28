@@ -129,6 +129,12 @@ configs:
     description: 留空直连，内网地址及容器服务名默认直连
     default: ""
 
+  - key: direct_hosts
+    type: list
+    label: 直连域名
+    description: "每行填写一个完整域名，不含协议、端口或路径。仅在主机名完全匹配时跳过代理。"
+    default: []
+
   - key: cn_proxy
     type: string
     label: DeepSeek 状态源代理
