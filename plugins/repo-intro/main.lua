@@ -108,7 +108,8 @@ end
 local function repo_cache_get(e)
     local v = jn.cache.get(repo_cache_key(e))
     if type(v) ~= "table" then return nil end
-    if cfg_bool("card_enabled", true) and (v.card_url == nil or v.card_url == "") then return nil end
+    -- 旧版 v7 摘要里的图片可能已经被 T2I 清理，图片改用独立缓存。
+    v.card_url = nil
     if (v.title == nil or v.title == "") and (v.summary == nil or v.summary == "") then return nil end
     return v
 end
@@ -340,7 +341,7 @@ local function pump_llm_queue()
     local rid = jn.llm.chat_async(job.messages, { timeout = cfg_num("llm_timeout", 60) })
     if not rid or rid == 0 then
         jn.log.warn("[repo-intro] llm.chat_async 提交失败，降级无摘要发送")
-        card.compose_and_send(job.batch)
+        card.start_cards(job.batch)
         pump_llm_queue()
         return
     end
@@ -360,7 +361,7 @@ local function start_llm(batch)
         end
     end
     if #usable == 0 then
-        card.compose_and_send(batch)
+        card.start_cards(batch)
         return
     end
     if not cfg_bool("enable_summary", true) or not jn.llm or not jn.llm.available() then
@@ -433,7 +434,7 @@ function on_timer_response(req_id, ctx, result, err)
         local rid = jn.llm.chat_async(batch.llm_messages, { timeout = cfg_num("llm_timeout", 60) })
         if not rid or rid == 0 then
             llm_busy = false
-            card.compose_and_send(batch)
+            card.start_cards(batch)
             pump_llm_queue()
             return
         end
@@ -519,7 +520,7 @@ end
 
 local function build_batch(all)
     local max = cfg_num("max_repos", 5)
-    local entries, uncached, cached_usable = {}, {}, {}
+    local entries, uncached = {}, {}
     for _, e in ipairs(all) do
         if #entries >= max then
             jn.log.info("[repo-intro] 单条链接数超过 " .. max .. "，忽略后续")
@@ -531,9 +532,8 @@ local function build_batch(all)
             e.meta = cached.meta
             e.issue = cached.issue
             e.pr = cached.pr
-            e.card_url = cached.card_url
+            e.from_cache = true
             e.done = true
-            cached_usable[#cached_usable + 1] = e
         else
             local dedup = jn.cache.get("dedup:" .. e.key)
             local d = tonumber(dedup)
@@ -548,7 +548,7 @@ local function build_batch(all)
         end
         entries[#entries + 1] = e
     end
-    return entries, uncached, cached_usable
+    return entries, uncached
 end
 
 function on_message(event)
@@ -562,7 +562,7 @@ function on_message(event)
     local parsed = forges.parse_urls(raw)
     if #parsed == 0 then return false, false end
 
-    local entries, uncached, cached_usable = build_batch(parsed)
+    local entries, uncached = build_batch(parsed)
     if #entries == 0 then return true, false end
 
     local target_id = (event.group_id ~= 0 and event.group_id) or event.user_id
@@ -581,7 +581,6 @@ function on_message(event)
 
     if #uncached == 0 then
         -- 全部命中缓存：群内仍做敏感词脱敏卡片检查
-        batch.llm_usable = cached_usable
         card.start_cards(batch)
         return true, false
     end
