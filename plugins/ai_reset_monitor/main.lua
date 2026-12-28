@@ -339,14 +339,14 @@ local function enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
     if not cand.is_state_probe then
         attach_lookback_context(cand, lookback_sec, now_ts)
     end
-    if cand.needs_status_lookup and cand.status_detail_url then
-        local id = jn.http.get_async(cand.status_detail_url, {
-            proxy = cand.status_proxy or "",
+    if cand.notice_kind or (cand.needs_status_lookup and cand.status_detail_url) then
+        local id = jn.http.get_async(cand.notice_kind and cand.source_url or cand.status_detail_url, {
+            proxy = cand.notice_proxy or cand.status_proxy or "",
             headers = {
                 ["User-Agent"] = common.UA,
                 ["Accept"] = "application/json, text/html, */*;q=0.8",
             },
-            ctx = { batch_id = batch.id, stage = "verify_status", cand = cand, lookback_sec = lookback_sec },
+            ctx = { batch_id = batch.id, stage = "detail", cand = cand, lookback_sec = lookback_sec },
         })
         if id and id ~= 0 then
             batch.pending_http = batch.pending_http + 1
@@ -764,6 +764,8 @@ local function process_source_candidates(batch, src, candidates)
                     local already_resolved = res_key and (batch.seen_incidents[res_key] or store.has_seen(res_key))
                     local suppressed_stage = inc_key and (batch.seen_incidents[inc_key] or store.has_seen(inc_key))
                     local cutoff_sec = can_rescue and math.max(fresh_cutoff_sec, 180 * 60) or fresh_cutoff_sec
+                    -- 列表只精确到日，给当天公告留出整天和跨午夜的轮询间隔。
+                    if cand.notice_date then cutoff_sec = cutoff_sec + 86400 end
                     if already_resolved or suppressed_stage then
                         -- 已恢复事故的事后文案修订，或启用了“仅推首次与恢复”时的中间更新，静默记录不再群发
                         batch.suppressed_marks[#batch.suppressed_marks + 1] = {
@@ -1059,10 +1061,12 @@ function on_http_response(req_id, ctx, result, err)
             accept_feed(batch, src, ok_resp and body or nil, reason)
         end
         if batch.pending_http == 0 then apply_feeds(batch) end
-    elseif ctx.stage == "verify_status" then
+    elseif ctx.stage == "detail" then
         local cand = ctx.cand
         if ok_resp then
-            if cand.status_is_summary_json then
+            if cand.notice_kind then
+                sources.attach_notice_detail(cand, body)
+            elseif cand.status_is_summary_json then
                 local comp_sum = sources.parse_summary_components(body, cand.affected)
                 if comp_sum then cand.components_summary = comp_sum end
             else

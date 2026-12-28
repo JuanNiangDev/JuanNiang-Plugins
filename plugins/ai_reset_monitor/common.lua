@@ -9,9 +9,12 @@ return function(jn)
     M.RESET_PRODUCTS = {
         "codex", "antigravity", "claude", "grok", "grok_bot",
         "glm", "qoder", "kimi", "gemini_cli", "cursor",
+        "opencode", "commandcode", "ollama", "aliyun", "baidu", "qwen",
+        "deepseek_ai", "minimax", "byteplus",
     }
     M.STATUS_PRODUCTS = {
         "openai_status", "claude_status", "deepseek_status", "grok_status",
+        "opencode_status", "commandcode_status", "minimax_status",
     }
 
     M.PRODUCT_LABELS = {
@@ -25,10 +28,22 @@ return function(jn)
         kimi            = "Kimi / Kimi Code",
         gemini_cli      = "Gemini CLI (Google)",
         cursor          = "Cursor",
+        opencode        = "OpenCode",
+        commandcode     = "Command Code",
+        ollama          = "Ollama",
+        aliyun          = "阿里云百炼",
+        baidu           = "百度智能云千帆",
+        qwen            = "通义千问 (Qwen)",
+        deepseek_ai     = "DeepSeek",
+        minimax         = "MiniMax",
+        byteplus        = "BytePlus",
         openai_status   = "OpenAI 服务状态",
         claude_status   = "Claude 服务状态",
         deepseek_status = "DeepSeek 服务状态",
         grok_status     = "Grok 服务状态",
+        opencode_status = "OpenCode 服务状态",
+        commandcode_status = "Command Code 服务状态",
+        minimax_status  = "MiniMax 服务状态",
     }
 
     local PRODUCT_ALIAS = {
@@ -221,7 +236,7 @@ return function(jn)
 
     function M.norm_product(raw)
         local s = M.trim(raw):lower()
-        return PRODUCT_ALIAS[s]
+        return PRODUCT_ALIAS[s] or (M.PRODUCT_LABELS[s] and s)
     end
 
     function M.norm_style(raw, fallback)

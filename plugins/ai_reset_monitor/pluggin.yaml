@@ -1,5 +1,5 @@
 name: "ai_reset_monitor"
-version: "2.0.0"
+version: "2.1.0"
 author: "Redrock"
 description: "按需接入 RSS、Atom、X 时间线订阅、重置聚合接口及服务状态页，支持跨源去重、分群订阅和四种播报风格。信源默认留空，配置示例见插件 README。"
 entry: "main.lua"

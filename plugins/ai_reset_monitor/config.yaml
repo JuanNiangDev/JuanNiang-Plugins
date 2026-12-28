@@ -15,7 +15,7 @@ configs:
   - key: group_subscriptions
     type: list
     label: 分群订阅规则
-    description: "每行一条，格式：群号|订阅键(all / reset_all / status_all / 逗号分隔产品键)|可选风格覆写(objective/persona/both/major_persona)。产品键：codex, antigravity, claude, grok, grok_bot, glm, qoder, kimi, gemini_cli, cursor, openai_status, claude_status, deepseek_status, grok_status。示例：123456789|all|both"
+    description: "每行一条，格式：群号|订阅键(all / reset_all / status_all / 逗号分隔产品键)|可选风格覆写(objective/persona/both/major_persona)。重置产品键：codex, antigravity, claude, grok, grok_bot, glm, qoder, kimi, gemini_cli, cursor, opencode, commandcode, ollama, aliyun, baidu, qwen, deepseek_ai, minimax, byteplus。状态产品键：openai_status, claude_status, deepseek_status, grok_status, opencode_status, commandcode_status, minimax_status。示例：123456789|all|both"
     default: []
 
   - key: summary_style
@@ -90,7 +90,7 @@ configs:
   - key: reset_sources
     type: list
     label: 重置信源（默认不接入任何站点）
-    description: "每行 解析器|产品键或*|显示名|地址。支持 whenreset_json、agy_json、whenaireset_rss、whenreset_rss、rss、atom、x_rss。推荐配置见插件 README。"
+    description: "每行 解析器|产品键或*|显示名|地址。支持 whenreset_json、agy_json、whenaireset_rss、whenreset_rss、rss、atom、x_rss、baidu_notices、aliyun_notices。aliyun_notices 需追加 |公告详情地址前缀。推荐配置见插件 README。"
     default: []
 
   - key: x_rss_template
@@ -108,7 +108,7 @@ configs:
   - key: status_sources
     type: list
     label: 故障与恢复信源
-    description: "每行 解析器|状态产品键|显示名|地址。支持 statuspage_json、status_rss、deepseek_entireweb、grok_statusgator。可在 JSON 地址后追加 |同站组件摘要地址。解析器加 fallback: 前缀表示同产品的备用源，按填入顺序接替。"
+    description: "每行 解析器|状态产品键|显示名|地址。支持 statuspage_json、status_rss、opencode_html、upptime_json、deepseek_entireweb、grok_statusgator。statuspage_json 可追加 |同站组件摘要地址。解析器加 fallback: 前缀表示同产品的备用源，按填入顺序接替。"
     default: []
 
   - key: extra_rss_feeds

@@ -421,7 +421,7 @@ return function(jn, common)
         local sql = [[
             SELECT DISTINCT ON (product) product, event_kind, announced_ts
             FROM ]] .. TABLE_SEEN .. [[
-            WHERE product IN ('openai_status', 'claude_status', 'deepseek_status', 'grok_status')
+            WHERE RIGHT(product, 7) = '_status'
               AND announced_ts >= ?
               AND event_kind IN ('status_incident', 'status_resolved')
             ORDER BY product, announced_ts DESC, created_at DESC

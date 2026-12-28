@@ -39,6 +39,17 @@ whenaireset_rss|*|WhenAIReset|https://whenaireset.com/feed.xml
 - `rss`、`atom` 支持自定义 RSS 2.0 / Atom。示例为 `rss|kimi|Kimi 公告|https://example.org/feed.xml`，使用时替换为真实地址。无固定产品的通用订阅可填 `*`，由关键词筛选后交给模型判断。
 - 同一条公告在多个来源出现时，优先用原帖 ID 关联。同一分钟的不同帖子各自判断。聚合接口中共用一条原帖的不同发放记录按各自的事件 ID 保留。
 
+### 国内云平台公告
+
+把需要的行填入 `reset_sources`。阿里云百炼的列表与详情位于不同站点，第五栏填写详情地址前缀。
+
+```text
+baidu_notices|baidu|百度智能云公告|https://cloud.baidu.com/news/notice
+aliyun_notices|aliyun|阿里云百炼公告|https://help.aliyun.com/zh/model-studio/product-announcements|https://www.aliyun.com/notice
+```
+
+列表按公告链接去重。新条目命中千帆、文心、Coding Plan、Token Plan 或额度相关词时，再读取百度正文或阿里云静态摘要。列表仅标日期，回看窗口额外覆盖一天，避免漏掉当天晚些时候发布的公告。模型只在有明确额度或刷新规则变化时提醒，纯调价和促销会跳过。阿里云摘要可能不包含全部条款。
+
 ## 订阅 X 时间线
 
 只配置 RSS 也可以使用。插件不会登录 X，也不会自行请求其他站点补全文本。需要及时识别回复中的简短确认时，请选择能提供回复和上下文的订阅服务。
@@ -67,6 +78,15 @@ grok_bot|bot
 qoder|qoder_ai_ide
 glm|Zai_org
 kimi|Kimi_Moonshot
+opencode|opencode
+commandcode|CommandCodeAI
+ollama|ollama
+aliyun|alibaba_cloud
+baidu|Baidu_Inc
+qwen|alibaba_qwen
+deepseek_ai|deepseek_ai
+minimax|MiniMax__AI
+byteplus|BytePlusGlobal
 ```
 
 有权限获取回复的 RSSHub 实例可试用 `http://rsshub:1200/twitter/user/{handle}/includeReplies=1&includeRts=0&includeReplyContext=1`。认证在 RSS 服务端设置，不要把登录态放进订阅地址。详见 [RSSHub X 路由](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/twitter/user.ts)。
@@ -79,7 +99,12 @@ kimi|Kimi_Moonshot
 statuspage_json|openai_status|OpenAI Status|https://status.openai.com/api/v2/incidents.json
 statuspage_json|claude_status|Claude Status|https://status.claude.com/api/v2/incidents.json
 status_rss|deepseek_status|DeepSeek Status|https://status.deepseek.com/history.rss
+status_rss|minimax_status|MiniMax Status|https://status.minimax.io/feed.rss
+opencode_html|opencode_status|OpenCode Status|https://status.opencode.ai/
+upptime_json|commandcode_status|Command Code Status|https://raw.githubusercontent.com/CommandCodeAI/commandcode-status/master/history/summary.json
 ```
+
+- `opencode_html` 读取页面当前状态。`upptime_json` 适用于只监控一项服务的 Upptime 摘要。两者只在正常和异常之间切换时提醒，时间表示插件观察到变化的时刻。
 
 - `statuspage_json` 按事故读取阶段、影响和组件变化。若源提供组件 ID，可在行尾追加 `|同站组件摘要地址`，仅补充该事故关联的组件。没有关联组件时不请求摘要。
 - `status_rss` 读取故障订阅和同站 `/incidents/` 详情。也可选用 `https://status.openai.com/feed.rss` 或 `https://status.claude.com/history.rss`。同一服务建议只选一种接口，避免不同格式的事故标识导致重复通知。
@@ -113,8 +138,8 @@ grok_statusgator|grok_status|StatusGator|https://statusgator.com/services/grok
 456789012|status_all|persona
 ```
 
-- `all` 订阅所有已配产品。`reset_all` 包含 `codex`、`antigravity`、`claude`、`grok`、`grok_bot`、`glm`、`qoder`、`kimi`、`gemini_cli`、`cursor`。
-- `status_all` 包含 `openai_status`、`claude_status`、`deepseek_status`、`grok_status`。
+- `all` 订阅所有已配产品。`reset_all` 包含 `codex`、`antigravity`、`claude`、`grok`、`grok_bot`、`glm`、`qoder`、`kimi`、`gemini_cli`、`cursor`、`opencode`、`commandcode`、`ollama`、`aliyun`、`baidu`、`qwen`、`deepseek_ai`、`minimax`、`byteplus`。
+- `status_all` 包含 `openai_status`、`claude_status`、`deepseek_status`、`grok_status`、`opencode_status`、`commandcode_status`、`minimax_status`。旧键 `deepseek` 仍表示服务状态，订阅额度提醒请用 `deepseek_ai`。
 - `summary_style` 默认 `both`。可选客观快报 `objective`、人格播报 `persona`、合并到一条消息 `both`，或仅重大事件追加人格播报 `major_persona`。
 - `notify_event_kinds` 可选择已执行重置 `direct_reset`、重置卡 `banked_reset`、预告 `scheduled_reset`、规则变更 `rule_change`。
 - 重置消息保留原始公告、适用范围与生效条件。状态消息优先说明当前影响、遗留风险和处置建议，再列出关键变化。各条通知保留机器人零宽标记。

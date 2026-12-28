@@ -93,6 +93,7 @@ return function(jn, common)
 direct_reset 为本轮已执行或已启动重置，分批生效要写清预计延迟，不能推断每个账号已到账。
 banked_reset 为实际发放可留存的重置次数或重置卡。功能上线、领取 API 赠金不等于发卡。
 scheduled_reset 为明确预告，保留截止时间与预计生效时间的区别。rule_change 为额度、倍率或刷新规则的实质变化，保留套餐、有效期及是否影响下次例行刷新。
+云厂商或模型团队发帖不代表所有产品都受影响。确认具体 AI 服务、套餐和额度变化。只有标题、调价、促销、模型上新、基础设施维护或笼统的权益升级，未明确改变额度或刷新规则时判 unrelated。公告发布日期不等于生效日期。
 unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关更新。只有短回复的上下文能明确对应同产品的重置预告，才可把 done 等识别为完成。不得把历史预告当成本次事实。
 同一帖同时报告上一轮完成和下一轮预告时，分句说明两轮。区分 Grok 与 Grok Bot、Antigravity 与 Gemini CLI。未明确全员、全付费用户时禁止扩大范围；is_major 仅用于明确覆盖全员或全付费用户的重置、发卡。正文 1 至 3 句，最多 180 字。]]
         end
@@ -112,7 +113,8 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
             "预设类型提示: " .. kind_hint,
             "公告作者: " .. tostring(cand.source_author or ""),
             "已知适用范围: " .. tostring(cand.scope or ""),
-            (cand.time_label or "公告") .. "时间(北京时间): " .. ((cand.announced_ts or 0) > 0 and common.format_cst(cand.announced_ts) or "未知"),
+            cand.notice_date and ("公告日期(北京时间): " .. cand.notice_date) or
+                (cand.time_label or "公告") .. "时间(北京时间): " .. ((cand.announced_ts or 0) > 0 and common.format_cst(cand.announced_ts) or "未知"),
             "链接: " .. tostring(cand.source_url or ""),
             "原标题: " .. common.clip(common.strip_wm(cand.title or ""), 200),
         }
@@ -135,7 +137,9 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
                 ctx_title, common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.lookback_context)), 1400))
         end
         if cand.is_state_probe then
-            parts[#parts + 1] = "第三方监测结果，非服务商公告。仅描述观测到的变化。"
+            parts[#parts + 1] = cand.official_probe
+                and "官方状态页快照。仅描述观测到的变化。性能下降不等于全面中断，观测时间不等于实际起止时间。"
+                or "第三方监测结果，非服务商公告。仅描述观测到的变化。"
         elseif cand.is_curated_reset and cand.preverified_structured then
             parts[#parts + 1] = "结构化事件已确认。保持给定产品、类型与范围，仅翻译和概括。未说明适用范围时留空。"
         elseif cand.is_curated_reset then
@@ -325,7 +329,8 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
             and common.format_cst(ev.announced_ts)
             or common.format_cst(os.time())
 
-        local tail = { "🕒 " .. (ev.time_label or "时间") .. "：" .. time_str }
+        local tail = { ev.notice_date and ("🕒 公告日期：" .. ev.notice_date)
+            or ("🕒 " .. (ev.time_label or "时间") .. "：" .. time_str) }
         if ev.source_name and ev.source_name ~= "" then
             local name = common.clip(ev.source_name, 48)
             if ev.source_home then name = name .. " " .. ev.source_home end

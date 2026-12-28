@@ -8,6 +8,7 @@ return function(jn, common)
         "bonus", "allowance", "credit", "replenish", "refresh", "cap",
         "double", "doubled", "rollout", "tier", "weekly", "5%-hour", "5 hour",
         "重置", "额度", "限额", "重置卡", "翻倍", "补偿", "恢复",
+        "配额", "用量", "限流", "权益", "coding plan", "token plan", "usage cap", "rate%-limit",
     }
 
     local function has_word(text, word)
@@ -307,9 +308,11 @@ return function(jn, common)
     local reset_kinds = {
         rss = true, atom = true, x_rss = true, whenreset_rss = true,
         whenaireset_rss = true, whenreset_json = true, agy_json = true,
+        baidu_notices = true, aliyun_notices = true,
     }
     local status_kinds = {
         statuspage_json = true, status_rss = true, deepseek_entireweb = true, grok_statusgator = true,
+        opencode_html = true, upptime_json = true,
     }
     local whenreset_products = { codex = "codex", claude = "claude", gemini = "antigravity", grok = "grok" }
 
@@ -361,7 +364,10 @@ return function(jn, common)
             local wildcard = token == "*" and not status and kind ~= "x_rss" and kind ~= "whenreset_rss"
             local product_ok = wildcard or (product and (product:match("_status$") ~= nil) == status)
             if not valid[kind] or not product_ok or not name or name == "" or not origin(url or "")
-                or (summary and (kind ~= "statuspage_json" or origin(summary) ~= origin(url)))
+                or (summary and kind ~= "aliyun_notices" and (kind ~= "statuspage_json" or origin(summary) ~= origin(url)))
+                or (kind == "aliyun_notices" and (product ~= "aliyun" or not origin(summary or "")))
+                or (kind == "baidu_notices" and product ~= "baidu")
+                or (kind == "opencode_html" and product ~= "opencode_status")
                 or (kind == "agy_json" and product and product ~= "antigravity")
                 or (kind == "deepseek_entireweb" and product ~= "deepseek_status")
                 or (kind == "grok_statusgator" and product ~= "grok_status") then
@@ -533,6 +539,80 @@ return function(jn, common)
         return "status_incident", is_major
     end
 
+    -- 公告列表只给出北京时间日期。详情请求放在基线、去重与时效判断之后。
+    local function cloud_notices(src, body)
+        local items, parsed = {}, 0
+        local function add(date, url, title)
+            local ts = common.parse_timestamp(date .. "T00:00:00+08:00")
+            if not ts then return end
+            parsed = parsed + 1
+            title = common.clean_html(title)
+            if not (M.looks_like_reset_tweet(title, false) or title:find("千帆") or title:find("文心")) then return end
+            items[#items + 1] = {
+                event_key = "notice:" .. src.product .. ":" .. common.fnv1a_hex(url),
+                product = src.product, source_name = src.name, source_url = url,
+                title = title, raw_text = title, announced_ts = ts, notice_date = date,
+                notice_kind = src.kind, notice_proxy = proxy_for(url, src.product, src.kind),
+            }
+        end
+        if src.kind == "baidu_notices" then
+            for path, card in body:gmatch('<a[^>]-href="(/news/notice_[%w%-]+)"[^>]*>(.-)</a>') do
+                local date, title = card:match("^(.-)<h2[^>]*>(.-)</h2>")
+                local d, m, y = common.clean_html(date):match("(%d+)%s*/%s*(%d+)%s*月%s*(%d%d%d%d)")
+                if y then add(string.format("%s-%02d-%02d", y, tonumber(m), tonumber(d)), origin(src.url) .. path, title) end
+            end
+        else
+            for id, card in body:gmatch('id="announcement%-(%d+)"[^>]*>(.-)</strong>') do
+                local date = card:match("<h3[^>]*>(%d%d%d%d%-%d%d%-%d%d)</h3>")
+                local title = card:match("<a[^>]*>(.-)</a>")
+                if date and title then add(date, src.summary_url:gsub("/+$", "") .. "/" .. id, title) end
+            end
+        end
+        if parsed == 0 then error("未识别到云平台公告列表") end
+        return items
+    end
+
+    function M.attach_notice_detail(cand, body)
+        local published, content
+        if cand.notice_kind == "baidu_notices" then
+            published, content = body:match('</h2>%s*<span[^>]*>([%d%-: ]+)</span>(.-)</div></div></div>')
+        else
+            published = body:match('data%-testid="notice%-create%-time">([%d%-: ]+)<')
+            -- 百炼详情页由浏览器渲染，静态页面只提供摘要。
+            content = body:match('<meta name="description" content="([^"]+)"')
+        end
+        if published then
+            local ts = common.parse_timestamp(published:gsub(" ", "T") .. "+08:00")
+            if ts then cand.announced_ts, cand.notice_date = ts, nil end
+        end
+        if content then cand.raw_text = cand.title .. "\n" .. common.clean_html(content) end
+    end
+
+    local function official_probe(src, body)
+        local state, text
+        if src.kind == "opencode_html" then
+            state = body:match('<body[^>]-data%-status="(%w+)"')
+            text = common.clean_html(body:match('<p id="summary"[^>]*>(.-)</p>'))
+        else
+            local services = jn.json.decode(body)
+            if #services ~= 1 then error("需要单服务 Upptime 状态摘要") end
+            state, text = services[1].status, services[1].name
+        end
+        local down = state == "down" or state == "degraded" or state == "outage"
+        if not down and state ~= "operational" and state ~= "up" then error("官方状态未知") end
+        local tag = down and "outage" or "normal"
+        local stage = state == "degraded" and "性能下降" or (down and "服务异常" or "服务正常")
+        return {{
+            event_key = src.id .. ":" .. tag, probe_key = src.id, probe_state = tag,
+            is_state_probe = true, official_probe = true, preverified_structured = true,
+            product = src.product, source_name = src.name, source_url = src.url,
+            event_kind = down and "status_incident" or "status_resolved",
+            is_major = down and state ~= "degraded", stage_label = stage,
+            title = src.name .. "：" .. stage, raw_text = state .. " " .. (text or ""),
+            announced_ts = os.time(), time_label = "观测",
+        }}
+    end
+
     function M.extract_candidates(src, body, needed_products, include_unsubscribed)
         local candidates = {}
 
@@ -543,7 +623,11 @@ return function(jn, common)
             return needed_products and needed_products[prod] == true
         end
 
-        if src.kind == "whenreset_json" then
+        if src.kind == "baidu_notices" or src.kind == "aliyun_notices" then
+            return wants(src.product) and cloud_notices(src, body) or {}
+        elseif src.kind == "opencode_html" or src.kind == "upptime_json" then
+            return wants(src.product) and official_probe(src, body) or {}
+        elseif src.kind == "whenreset_json" then
             local data = jn.json.decode(body)
             assert(data and type(data.events) == "table", "缺少 events")
             local kinds = { reset = "direct_reset", card = "banked_reset" }
