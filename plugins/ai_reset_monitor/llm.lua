@@ -4,12 +4,12 @@ return function(jn, common)
     local M = {}
 
     local KIND_LABELS = {
-        direct_reset    = "直接全员/全套餐重置",
-        banked_reset    = "发放重置卡 / 补偿券",
-        scheduled_reset = "官方预告即将重置",
+        direct_reset    = "额度重置",
+        banked_reset    = "发放重置卡",
+        scheduled_reset = "重置预告",
         rule_change     = "重大额度 / 规则变更",
-        status_incident = "官方服务故障 / 性能异常",
-        status_resolved = "官方服务已恢复",
+        status_incident = "服务异常",
+        status_resolved = "服务已恢复",
     }
 
     function M.kind_label(kind)
@@ -227,7 +227,7 @@ return function(jn, common)
         local low = raw:lower()
 
         local title = common.trim(cand.title or "")
-        local scope = "详见官方原链"
+        local scope = cand.scope or ""
         local summary = raw
 
         if kind == "status_incident" or kind == "status_resolved" then
@@ -260,7 +260,7 @@ return function(jn, common)
                     summary = string.format("%s当前阶段：%s（LLM 翻译暂时不可用，请点击原链查看官方英文详情）。", prod_label, stage_cn)
                 end
             end
-        else
+        elseif not cand.localized then
             if ascii_ratio(title) > 0.35 then
                 title = prod_label .. " · " .. M.kind_label(kind)
             end
@@ -278,7 +278,7 @@ return function(jn, common)
             title = common.clip(common.convert_utc_text_to_cst(title), 60),
             scope = scope,
             objective_summary = common.clip(common.convert_utc_text_to_cst(summary), 200),
-            persona_comment = is_major and "额度/状态有重要更新，快点开看看是不是回满血啦~" or "",
+            persona_comment = "",
         }
     end
 
@@ -328,14 +328,22 @@ return function(jn, common)
             and common.format_cst(ev.announced_ts)
             or common.format_cst(os.time())
 
-        if effective == "persona" then
-            local tail = {}
-            tail[#tail + 1] = "🕒 时间：" .. time_str
-            if ev.source_url and ev.source_url ~= "" then
-                tail[#tail + 1] = "🔗 原链：" .. ev.source_url
+        local tail = { "🕒 " .. (ev.time_label or "时间") .. "：" .. time_str }
+        if ev.source_name and ev.source_name ~= "" then
+            local name = common.clip(ev.source_name, 48)
+            if ev.source_home then name = name .. " " .. ev.source_home end
+            if ev.source_author and ev.source_author ~= "" then
+                name = name .. " · @" .. ev.source_author:gsub("^@", "")
             end
+            tail[#tail + 1] = "📡 信源：" .. name
+        end
+        if ev.source_url and ev.source_url ~= "" and ev.source_url ~= ev.source_home then
+            tail[#tail + 1] = "🔗 原链：" .. ev.source_url
+        end
+        local tail_str = table.concat(tail, "\n")
+
+        if effective == "persona" then
             local header = string.format("%s [%s · %s]", icon, prod_label, kind_label)
-            local tail_str = table.concat(tail, "\n")
             local overhead = common.utf8_len(header) + common.utf8_len(tail_str) + 2
             local body_budget = math.max(40, max_total - overhead)
             local body = common.trim(ev.persona_comment or "")
@@ -359,16 +367,6 @@ return function(jn, common)
             head_lines[#head_lines + 1] = "🧩 组件：" .. common.clip(ev.components_summary, 140)
         end
 
-        local tail_lines = {
-            "🕒 时间：" .. time_str,
-        }
-        if ev.source_name and ev.source_name ~= "" then
-            tail_lines[#tail_lines + 1] = "📡 信源：" .. common.clip(ev.source_name, 40)
-        end
-        if ev.source_url and ev.source_url ~= "" then
-            tail_lines[#tail_lines + 1] = "🔗 原链：" .. ev.source_url
-        end
-
         local persona_block = ""
         if effective == "both" then
             local p = common.trim(ev.persona_comment or "")
@@ -378,18 +376,17 @@ return function(jn, common)
         end
 
         local head_str = table.concat(head_lines, "\n")
-        local tail_str = table.concat(tail_lines, "\n")
         local detail_raw = common.trim(ev.objective_summary or "")
 
-        local rendered
-        if detail_raw ~= "" then
-            local fixed_len = common.utf8_len(head_str) + common.utf8_len(tail_str) + common.utf8_len(persona_block) + 7
-            local detail_budget = math.max(30, max_total - fixed_len)
-            local detail_line = "📝 详情：" .. common.clip(detail_raw, detail_budget)
-            rendered = common.clip(head_str .. "\n" .. detail_line .. "\n" .. tail_str .. persona_block, max_total)
-        else
-            rendered = common.clip(head_str .. "\n" .. tail_str .. persona_block, max_total)
+        -- 先为原帖与署名留出完整空间，再按预算裁剪正文、人格评论。
+        local budget = math.max(20, max_total - common.utf8_len(tail_str) - 2)
+        local head = common.clip(head_str, math.max(common.utf8_len(first_line), budget - 32))
+        local remaining = budget - common.utf8_len(head)
+        if detail_raw ~= "" and remaining > 8 then
+            head = head .. "\n📝 详情：" .. common.clip(detail_raw, remaining - 6)
         end
+        if common.utf8_len(head .. persona_block) > budget then persona_block = "" end
+        local rendered = head .. "\n" .. tail_str .. persona_block
 
         -- 水印始终附着在首行末尾，绝不参与 clip 裁剪
         local nl = rendered:find("\n", 1, true)

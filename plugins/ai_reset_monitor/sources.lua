@@ -1,256 +1,7 @@
--- sources.lua — 官方信源注册、RSS/Atom/JSON 解析、X 原帖回源核验与 DeepSeek 降级
+-- sources.lua — 按配置选择信源，解析重置公告与故障事件
 
 return function(jn, common)
     local M = {}
-
-    -- 内置官方 X 时间线（fxtwitter.com/<handle>/feed.xml，均已实测 HTTP 200）
-    local FXTWITTER_HANDLES = {
-        { handle = "thsottiaux",    product = "codex",       name = "Tibo (@thsottiaux)" },
-        { handle = "OpenAIDevs",    product = "codex",       name = "OpenAI Devs (@OpenAIDevs)" },
-        { handle = "_mohansolo",    product = "antigravity", name = "Varun Mohan (@_mohansolo)" },
-        { handle = "ClaudeDevs",    product = "claude",      name = "Claude Devs (@ClaudeDevs)" },
-        { handle = "bcherny",       product = "claude",      name = "Boris Cherny (@bcherny)" },
-        { handle = "claudeai",      product = "claude",      name = "Claude (@claudeai)" },
-        { handle = "AnthropicAI",   product = "claude",      name = "Anthropic (@AnthropicAI)" },
-        { handle = "bot",           product = "grok_bot",    name = "Grok Bot (@bot)" },
-        { handle = "grok",          product = "grok",        name = "Grok (@grok)" },
-        { handle = "elonmusk",      product = "grok",        name = "Elon Musk (@elonmusk)" },
-        { handle = "qoder_ai_ide",  product = "qoder",       name = "Qoder (@qoder_ai_ide)" },
-    }
-
-    M.X_BEARER = "Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA"
-
-    local X_USER_FEATURES = {
-        hidden_profile_subscriptions_enabled = true,
-        profile_label_improvements_pcf_label_in_post_enabled = true,
-        responsive_web_profile_redirect_enabled = false,
-        rweb_tipjar_consumption_enabled = true,
-        verified_phone_label_enabled = false,
-        subscriptions_verification_info_is_identity_verified_enabled = true,
-        subscriptions_verification_info_verified_default_enabled = true,
-        highlights_tweets_tab_ui_enabled = true,
-        responsive_web_twitter_article_notes_tab_enabled = true,
-        subscriptions_feature_can_gift_premium = true,
-        creator_subscriptions_tweet_preview_api_enabled = true,
-        responsive_web_graphql_skip_user_profile_image_extensions_enabled = false,
-        responsive_web_graphql_timeline_navigation_enabled = true,
-    }
-
-    local X_TWEET_FEATURES = {
-        rweb_video_screen_enabled = false,
-        profile_label_improvements_pcf_label_in_post_enabled = true,
-        responsive_web_profile_redirect_enabled = false,
-        rweb_tipjar_consumption_enabled = true,
-        verified_phone_label_enabled = false,
-        creator_subscriptions_tweet_preview_api_enabled = true,
-        responsive_web_graphql_timeline_navigation_enabled = true,
-        responsive_web_graphql_skip_user_profile_image_extensions_enabled = false,
-        premium_content_api_read_enabled = false,
-        communities_web_enable_tweet_community_results_fetch = true,
-        c9s_tweet_anatomy_moderator_badge_enabled = true,
-        responsive_web_grok_analyze_button_fetch_trends_enabled = false,
-        responsive_web_grok_analyze_post_followups_enabled = true,
-        responsive_web_jetfuel_frame = true,
-        responsive_web_grok_share_attachment_enabled = true,
-        articles_preview_enabled = true,
-        responsive_web_edit_tweet_api_enabled = true,
-        graphql_is_translatable_rweb_tweet_is_translatable_enabled = true,
-        view_counts_everywhere_api_enabled = true,
-        longform_notetweets_consumption_enabled = true,
-        responsive_web_twitter_article_tweet_consumption_enabled = true,
-        tweet_awards_web_tipping_enabled = false,
-        responsive_web_grok_show_grok_translated_post = false,
-        responsive_web_grok_analysis_button_from_backend = true,
-        creator_subscriptions_quote_tweet_preview_api_enabled = false,
-        freedom_of_speech_not_reach_fetch_enabled = true,
-        standardized_nudges_misinfo = true,
-        tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled = true,
-        longform_notetweets_rich_text_read_enabled = true,
-        longform_notetweets_inline_media_enabled = true,
-        responsive_web_grok_image_annotation_enabled = true,
-        responsive_web_grok_imagine_annotation_enabled = true,
-        responsive_web_grok_community_note_auto_translation_enabled = false,
-        responsive_web_enhance_cards_enabled = false,
-    }
-
-    function M.x_api_headers(x_auth)
-        return {
-            ["User-Agent"] = common.UA,
-            ["Accept"] = "*/*",
-            ["Accept-Language"] = "en-US,en;q=0.9",
-            ["Cookie"] = x_auth.cookie_header,
-            ["X-Csrf-Token"] = x_auth.ct0,
-            ["Authorization"] = M.X_BEARER,
-            ["X-Twitter-Auth-Type"] = "OAuth2Session",
-            ["X-Twitter-Active-User"] = "yes",
-            ["Referer"] = "https://x.com/",
-            ["Origin"] = "https://x.com",
-        }
-    end
-
-    function M.build_x_targets(needed_products, fetch_all)
-        local targets = {}
-        if not common.cfg_bool("enable_x_cookie_sources", true) then
-            return targets
-        end
-        local function need(prod)
-            if fetch_all then return true end
-            if not needed_products then return false end
-            return needed_products[prod] == true
-        end
-        for _, item in ipairs(FXTWITTER_HANDLES) do
-            local want = need(item.product)
-            if not want and item.product == "grok" and need("grok_bot") then
-                want = true
-            end
-            if want then
-                targets[#targets + 1] = {
-                    id = "xapi_" .. item.handle,
-                    kind = "x_gql_tweets",
-                    product = item.product,
-                    name = item.name .. " (X Cookie 直连)",
-                    handle = item.handle,
-                    proxy = common.cfg_string("foreign_proxy", ""),
-                }
-            end
-        end
-        return targets
-    end
-
-    function M.extract_main_js_url(html)
-        if type(html) ~= "string" then return nil end
-        return html:match("https://abs%.twimg%.com/responsive%-web/client%-web/main%.[%w_%-]+%.js")
-    end
-
-    function M.extract_gql_query_ids(js_body)
-        if type(js_body) ~= "string" then return {} end
-        local qids = {}
-        local wanted = {
-            UserByScreenName = true,
-            UserTweets = true,
-            TweetResultByRestId = true,
-        }
-        for qid, op in js_body:gmatch('queryId%s*:%s*"([%w_%-]+)"%s*,%s*operationName%s*:%s*"([%w_]+)"') do
-            if wanted[op] then qids[op] = qid end
-        end
-        if not qids.UserTweets or not qids.UserByScreenName then
-            for op, qid in js_body:gmatch('operationName%s*:%s*"([%w_]+)"%s*,%s*queryId%s*:%s*"([%w_%-]+)"') do
-                if wanted[op] and not qids[op] then qids[op] = qid end
-            end
-        end
-        return qids
-    end
-
-    function M.build_user_by_screen_name_url(qid, handle)
-        local vars = jn.json.encode({ screen_name = handle, withGrokTranslatedBio = false })
-        local feats = jn.json.encode(X_USER_FEATURES)
-        return "https://x.com/i/api/graphql/" .. qid .. "/UserByScreenName?variables="
-            .. common.url_encode(vars) .. "&features=" .. common.url_encode(feats)
-    end
-
-    function M.build_user_tweets_url(qid, user_id, count)
-        local vars = jn.json.encode({
-            userId = tostring(user_id),
-            count = count or 15,
-            includePromotedContent = false,
-            withQuickPromoteEligibilityTweetFields = false,
-            withVoice = true,
-        })
-        local feats = jn.json.encode(X_TWEET_FEATURES)
-        return "https://x.com/i/api/graphql/" .. qid .. "/UserTweets?variables="
-            .. common.url_encode(vars) .. "&features=" .. common.url_encode(feats)
-    end
-
-    function M.build_tweet_detail_url(qid, tweet_id)
-        local vars = jn.json.encode({
-            tweetId = tostring(tweet_id),
-            withCommunity = false,
-            includePromotedContent = false,
-            withVoice = false,
-        })
-        local feats = jn.json.encode(X_TWEET_FEATURES)
-        return "https://x.com/i/api/graphql/" .. qid .. "/TweetResultByRestId?variables="
-            .. common.url_encode(vars) .. "&features=" .. common.url_encode(feats)
-    end
-
-    function M.extract_x_user_rest_id(body)
-        local ok, data = pcall(jn.json.decode, body)
-        if not ok or type(data) ~= "table" then return nil end
-        local res = data.data and data.data.user and data.data.user.result
-        if type(res) == "table" and res.rest_id and res.rest_id ~= "" then
-            return tostring(res.rest_id)
-        end
-        return nil
-    end
-
-    function M.extract_x_tweet_from_result(node)
-        if type(node) ~= "table" then return nil end
-        if node.__typename == "TweetWithVisibilityResults" and type(node.tweet) == "table" then
-            node = node.tweet
-        end
-        local rid = node.rest_id
-        local leg = node.legacy
-        if not rid or type(leg) ~= "table" or type(leg.full_text) ~= "string" then
-            return nil
-        end
-        -- 跳过纯转推，仅保留本人原创/引用/长文帖
-        if leg.retweeted_status_result ~= nil then
-            return nil
-        end
-        local text = leg.full_text
-        local note = node.note_tweet and node.note_tweet.note_tweet_results and node.note_tweet.note_tweet_results.result
-        if type(note) == "table" and type(note.text) == "string" and note.text ~= "" then
-            text = note.text
-        end
-        local screen = ""
-        local ur = node.core and node.core.user_results and node.core.user_results.result
-        if type(ur) == "table" then
-            screen = (ur.core and ur.core.screen_name) or (ur.legacy and ur.legacy.screen_name) or ""
-        end
-        return {
-            id = tostring(rid),
-            text = common.trim(text),
-            created_at = tostring(leg.created_at or ""),
-            ts = common.parse_timestamp(leg.created_at or "") or 0,
-            screen_name = tostring(screen or ""),
-        }
-    end
-
-    function M.parse_x_tweet_detail_json(body)
-        local ok, data = pcall(jn.json.decode, body)
-        if not ok or type(data) ~= "table" then return nil end
-        local res = data.data and data.data.tweetResult and data.data.tweetResult.result
-        return M.extract_x_tweet_from_result(res)
-    end
-
-    function M.parse_x_user_tweets_json(body, default_handle)
-        local ok, data = pcall(jn.json.decode, body)
-        if not ok or type(data) ~= "table" then return {} end
-        local out, seen = {}, {}
-        local function walk(v, depth)
-            if type(v) ~= "table" or depth > 24 then return end
-            if v.rest_id and type(v.legacy) == "table" and type(v.legacy.full_text) == "string" then
-                local tw = M.extract_x_tweet_from_result(v)
-                if tw and not seen[tw.id] then
-                    -- 若接口返回带 screen_name 且与监控号不同（如他人的插入推文），跳过
-                    if tw.screen_name == "" or not default_handle
-                        or tw.screen_name:lower() == default_handle:lower() then
-                        seen[tw.id] = true
-                        out[#out + 1] = tw
-                    end
-                end
-                return
-            end
-            for _, child in pairs(v) do
-                if type(child) == "table" then
-                    walk(child, depth + 1)
-                end
-            end
-        end
-        walk(data, 0)
-        table.sort(out, function(a, b) return (a.ts or 0) > (b.ts or 0) end)
-        return out
-    end
 
     local RESET_KEYWORDS = {
         "reset", "quota", "rate limit", "usage limit", "limit", "banked",
@@ -259,7 +10,7 @@ return function(jn, common)
         "重置", "额度", "限额", "重置卡", "翻倍", "补偿", "恢复",
     }
 
-    function M.looks_like_reset_tweet(text, handle)
+    function M.looks_like_reset_tweet(text)
         local low = tostring(text or ""):lower()
         if low == "" then return false end
         for _, kw in ipairs(RESET_KEYWORDS) do
@@ -552,188 +303,102 @@ return function(jn, common)
     -- ----------------------------------------------------------------
     -- 构建本次轮询任务列表（支持 scope="all" | "status" | "x" 按独立频率裁剪）
     -- ----------------------------------------------------------------
-    function M.build_source_list(needed_products, fetch_all, scope)
-        scope = scope or "all"
-        local want_x = (scope == "all" or scope == "x")
-        local want_status = (scope == "all" or scope == "status")
-        local sources = {}
-        local fx_on = want_x and common.cfg_bool("enable_fxtwitter_sources", true)
-        local agg_on = want_x and common.cfg_bool("enable_aggregator_sources", true)
-        local st_on = want_status and common.cfg_bool("enable_status_sources", true)
-        local f_proxy = common.cfg_string("foreign_proxy", "")
-        local c_proxy = common.cfg_string("cn_proxy", "")
+    local reset_kinds = {
+        rss = true, atom = true, x_rss = true, whenreset_rss = true,
+        whenaireset_rss = true, whenreset_json = true, agy_json = true,
+    }
+    local status_kinds = {
+        statuspage_json = true, status_rss = true, deepseek_entireweb = true, grok_statusgator = true,
+    }
+    local whenreset_products = { codex = "codex", claude = "claude", gemini = "antigravity", grok = "grok" }
 
-        local function need(prod)
-            if fetch_all then return true end
-            if not needed_products then return false end
-            return needed_products[prod] == true
+    local function origin(url)
+        return url:match("^https?://[^/?#]+")
+    end
+
+    local function proxy_for(url, product, kind)
+        local host = url:match("^https?://([^/:]+)") or ""
+        local octet = tonumber(host:match("^172%.(%d+)%."))
+        if not host:find(".", 1, true) or host:match("^127%.") or host:match("^10%.")
+            or host:match("^192%.168%.") or (octet and octet >= 16 and octet <= 31) then
+            return ""
         end
+        local domestic = product == "deepseek_status" and kind ~= "deepseek_entireweb"
+        return common.cfg_string(domestic and "cn_proxy" or "foreign_proxy", "")
+    end
 
-        if fx_on then
-            for _, item in ipairs(FXTWITTER_HANDLES) do
-                local want = need(item.product)
-                -- @elonmusk 偶发同时提及 grok_bot；订阅任一 grok* 时都监控
-                if not want and item.product == "grok" and need("grok_bot") then
-                    want = true
-                end
-                if want then
-                    sources[#sources + 1] = {
-                        id = "fx_" .. item.handle,
-                        kind = "fx_rss",
-                        product = item.product,
-                        name = item.name,
-                        url = "https://fxtwitter.com/" .. item.handle .. "/feed.xml",
-                        proxy = f_proxy,
-                        handle = item.handle,
-                    }
-                end
-            end
+    -- 只从用户填写的列表构造请求。显示名和行号不参与基线键。
+    function M.build_source_list(needed, fetch_all, scope)
+        local list, errors, seen = {}, {}, {}
+        local function need(p)
+            return fetch_all or (needed and needed[p])
         end
-
-        if agg_on then
-            -- whenaireset 覆盖多产品（含 GLM / Kimi / Gemini CLI / Cursor 与交叉核验）
-            local need_any_reset = fetch_all
-            if not need_any_reset and needed_products then
-                for _, pk in ipairs(common.RESET_PRODUCTS) do
-                    if needed_products[pk] then need_any_reset = true break end
+        local function selected(kind, product)
+            if product then return need(product) end
+            if kind == "agy_json" then return need("antigravity") end
+            if kind == "whenreset_json" then
+                for _, p in pairs(whenreset_products) do
+                    if need(p) then return true end
+                end
+            else
+                for _, p in ipairs(common.RESET_PRODUCTS) do
+                    if need(p) then return true end
                 end
             end
-            if need_any_reset then
-                sources[#sources + 1] = {
-                    id = "agg_whenaireset",
-                    kind = "whenaireset_rss",
-                    product = nil,
-                    name = "WhenAIReset RSS",
-                    url = "https://whenaireset.com/feed.xml",
-                    proxy = f_proxy,
-                }
-            end
-            if need("antigravity") then
-                sources[#sources + 1] = {
-                    id = "agg_agyresets",
-                    kind = "agyresets_json",
-                    product = "antigravity",
-                    name = "AGY Resets API",
-                    url = "https://agyresets.com/api/v1/status",
-                    proxy = f_proxy,
-                }
-            end
-            if need("codex") then
-                sources[#sources + 1] = {
-                    id = "agg_whenreset_codex",
-                    kind = "whenreset_rss",
-                    product = "codex",
-                    name = "WhenReset Codex RSS",
-                    url = "https://whenreset.dev/api/reset-feed?provider=codex",
-                    proxy = f_proxy,
-                }
-            end
-            if need("claude") then
-                sources[#sources + 1] = {
-                    id = "agg_whenreset_claude",
-                    kind = "whenreset_rss",
-                    product = "claude",
-                    name = "WhenReset Claude RSS",
-                    url = "https://whenreset.dev/api/reset-feed?provider=claude",
-                    proxy = f_proxy,
-                }
-            end
-            if need("grok") or need("grok_bot") then
-                sources[#sources + 1] = {
-                    id = "agg_whenreset_grok",
-                    kind = "whenreset_rss",
-                    product = "grok",
-                    name = "WhenReset Grok RSS",
-                    url = "https://whenreset.dev/api/reset-feed?provider=grok",
-                    proxy = f_proxy,
-                }
-            end
+            return false
         end
-
-        if st_on then
-            if need("openai_status") then
-                sources[#sources + 1] = {
-                    id = "status_openai",
-                    kind = "status_v2_json",
-                    product = "openai_status",
-                    name = "OpenAI Status",
-                    url = "https://status.openai.com/api/v2/incidents.json",
-                    summary_url = "https://status.openai.com/api/v2/summary.json",
-                    fallback_urls = {
-                        { kind = "status_rss", url = "https://status.openai.com/feed.rss", proxy = f_proxy },
-                    },
-                    proxy = f_proxy,
-                }
+        local function add(key, index, kind, token, name, url, summary)
+            local status = key == "status_sources"
+            local valid = status and status_kinds or reset_kinds
+            local product = common.norm_product(token)
+            local wildcard = token == "*" and not status and kind ~= "x_rss" and kind ~= "whenreset_rss"
+            local product_ok = wildcard or (product and (product:match("_status$") ~= nil) == status)
+            if not valid[kind] or not product_ok or not name or name == "" or not origin(url or "")
+                or (summary and (kind ~= "statuspage_json" or origin(summary) ~= origin(url)))
+                or (kind == "agy_json" and product and product ~= "antigravity")
+                or (kind == "deepseek_entireweb" and product ~= "deepseek_status")
+                or (kind == "grok_statusgator" and product ~= "grok_status") then
+                errors[#errors + 1] = key .. " 第 " .. index .. " 行配置无效"
+                return
             end
-            if need("claude_status") then
-                sources[#sources + 1] = {
-                    id = "status_claude",
-                    kind = "status_v2_json",
-                    product = "claude_status",
-                    name = "Claude Status",
-                    url = "https://status.claude.com/api/v2/incidents.json",
-                    fallback_urls = {
-                        { kind = "status_rss", url = "https://status.claude.com/history.rss", proxy = f_proxy },
-                    },
-                    proxy = f_proxy,
-                }
-            end
-            if need("deepseek_status") then
-                local primary_ds = common.cfg_bool("deepseek_try_official_first", true)
-                sources[#sources + 1] = {
-                    id = "status_deepseek",
-                    kind = primary_ds and "deepseek_official_rss" or "deepseek_entireweb",
-                    product = "deepseek_status",
-                    name = primary_ds and "DeepSeek Status (Official)" or "DeepSeek Status (Entireweb)",
-                    url = primary_ds
-                        and "https://status.deepseek.com/history.rss"
-                        or "https://www.entireweb.com/zh-cn/status/deepseek",
-                    fallback_urls = primary_ds and {
-                        { kind = "deepseek_official_rss", url = "https://status.deepseek.com/feed.rss", proxy = c_proxy },
-                        { kind = "deepseek_entireweb", url = "https://www.entireweb.com/zh-cn/status/deepseek", proxy = f_proxy ~= "" and f_proxy or c_proxy },
-                    } or nil,
-                    proxy = primary_ds and c_proxy or (f_proxy ~= "" and f_proxy or c_proxy),
-                }
-            end
-            if need("grok_status") then
-                sources[#sources + 1] = {
-                    id = "status_grok",
-                    kind = "grok_statusgator",
-                    product = "grok_status",
-                    name = "Grok Status (StatusGator)",
-                    url = "https://statusgator.com/services/grok",
-                    proxy = f_proxy,
-                }
-            end
+            if not selected(kind, product) then return end
+            local id = kind .. ":" .. (product or "*") .. ":" .. common.fnv1a_hex(url)
+            if seen[id] then return end
+            seen[id] = true
+            list[#list + 1] = {
+                id = id, kind = kind, product = product, name = name, url = url,
+                summary_url = summary, proxy = proxy_for(url, product, kind),
+            }
         end
-
-        -- 自定义扩展 RSS / Atom 源（参考 juya，支持 RSSHub 等多源）
-        if want_x then
-            for idx, line in ipairs(common.cfg_list("extra_rss_feeds")) do
-                local pkey, url = line:match("^([%w_%-]+)|(https?://.+)$")
-                local mapped = nil
-                if pkey and url then
-                    mapped = common.norm_product(pkey)
+        local function read_list(key)
+            for i, line in ipairs(common.cfg_list(key)) do
+                local p = {}
+                for field in (line .. "|"):gmatch("(.-)|") do p[#p + 1] = common.trim(field) end
+                if #p == 4 or #p == 5 then
+                    add(key, i, p[1], p[2], p[3], p[4], p[5])
                 else
-                    url = line
-                end
-                if url:match("^https?://") and (not mapped or need(mapped)) then
-                    sources[#sources + 1] = {
-                        id = "extra_" .. tostring(idx) .. "_" .. common.fnv1a_hex(url),
-                        kind = "custom_rss",
-                        product = mapped,
-                        name = "Custom RSS #" .. tostring(idx),
-                        url = url,
-                        -- 内网地址（localhost/127.0.0.1/172.x/10.x/192.168.x/rsshub）不走海外代理
-                        proxy = (url:find("127%.0%.0%.1") or url:find("localhost")
-                            or url:find("172%.") or url:find("10%.") or url:find("192%.168%.")
-                            or url:find("rsshub:")) and "" or f_proxy,
-                    }
+                    errors[#errors + 1] = key .. " 第 " .. i .. " 行字段数错误"
                 end
             end
         end
-
-        return sources
+        if scope ~= "status" then
+            read_list("reset_sources")
+            local template = common.cfg_string("x_rss_template", "")
+            for i, line in ipairs(common.cfg_list("x_accounts")) do
+                local product, handle = line:match("^([%w_%-]+)%s*|%s*@?([%w_]+)$")
+                if handle and template:find("{handle}", 1, true) then
+                    add("x_accounts", i, "x_rss", product, "@" .. handle, (template:gsub("{handle}", handle)))
+                else
+                    errors[#errors + 1] = "x_accounts 第 " .. i .. " 行账号或地址模板无效"
+                end
+            end
+            for i, line in ipairs(common.cfg_list("extra_rss_feeds")) do
+                local product, url = line:match("^([%w_%-]+)|(https?://.+)$")
+                add("extra_rss_feeds", i, "rss", product or "*", "RSS #" .. i, url or line)
+            end
+        end
+        if scope ~= "x" then read_list("status_sources") end
+        return list, errors
     end
 
     -- ----------------------------------------------------------------
@@ -848,49 +513,76 @@ return function(jn, common)
         local candidates = {}
 
         local function wants(prod)
+            if src.product and prod ~= src.product then return false end
             if include_unsubscribed then return true end
             if not prod then return true end
             return needed_products and needed_products[prod] == true
         end
 
-        if src.kind == "agyresets_json" then
-            local ok, data = pcall(jn.json.decode, body)
-            if not ok or type(data) ~= "table" or type(data.data) ~= "table" then
-                return candidates
-            end
-            local d = data.data
-            local function push_agy(node, kind_override, is_sched)
-                if type(node) ~= "table" then return end
-                local id = tostring(node.id or "")
-                local src_url = (type(node.source) == "table" and node.source.url) or ""
-                local xid, xurl = M.extract_x_status_id(src_url)
-                if not xid and id ~= "" and id:match("^%d+$") then
-                    xid = id
-                    xurl = src_url ~= "" and src_url or ("https://x.com/_mohansolo/status/" .. id)
+        if src.kind == "whenreset_json" then
+            local data = jn.json.decode(body)
+            assert(data and type(data.events) == "table", "缺少 events")
+            local kinds = { reset = "direct_reset", card = "banked_reset" }
+            local scopes = { all = "全部用户", paid = "付费用户" }
+            candidates.item_count = #data.events
+            for _, ev in ipairs(data.events) do
+                local prod = whenreset_products[ev.provider]
+                local kind = kinds[ev.type]
+                local ts = common.parse_timestamp(ev.landedAt)
+                if prod and wants(prod) and kind and ev.id and ts and ts <= os.time()
+                    and not ev.silent and not ev.provisional then
+                    local posts = ev.sources or {}
+                    local post = posts[1] or {}
+                    for _, p in ipairs(posts) do
+                        if p.role == "landed" then post = p break end
+                    end
+                    local xid, xurl = M.extract_x_status_id(post.url)
+                    xid = xid or post.postId
+                    local title = common.PRODUCT_LABELS[prod] .. (ev.type == "card" and " 发放重置卡" or " 额度已重置")
+                    local reason = type(ev.reasonNote) == "table" and ev.reasonNote["zh-CN"] or nil
+                    local scope = scopes[ev.scope] or (ev.scope ~= "unspecified" and ev.scope or "")
+                    local key = "wr-event:" .. tostring(ev.id)
+                    candidates[#candidates + 1] = {
+                        event_key = xid and ("x:" .. xid) or key, provider_key = key,
+                        product = prod, event_kind = kind, is_major = ev.scope == "all" or ev.scope == "paid",
+                        source_name = src.name, source_author = post.account,
+                        source_url = xurl or post.url or origin(src.url), x_status_id = xid,
+                        title = title, raw_text = title .. (reason and ("，原因：" .. reason) or ""),
+                        scope = scope, announced_ts = ts, time_label = "生效",
+                        preverified_structured = true, is_curated_reset = true, localized = true,
+                    }
                 end
+            end
+            return candidates
+        end
+
+        if src.kind == "agy_json" then
+            local data = jn.json.decode(body)
+            assert(data and type(data.data) == "table", "缺少 data")
+            local function push(node, scheduled)
+                if type(node) ~= "table" then return end
+                local post = node.source or {}
+                local xid, xurl = M.extract_x_status_id(post.url)
+                local id = tostring(node.id or "")
                 local ts = common.parse_timestamp(node.announced_at or node.scheduled_for or "") or 0
-                local text = common.trim(node.text or "")
-                if text == "" and not is_sched then return end
-                local ev_key = xid and ("x:" .. xid) or ("agy:" .. id .. ":" .. tostring(ts))
+                local text = common.trim(node.text)
+                if text == "" and not scheduled then return end
+                local kind = scheduled and "scheduled_reset" or "direct_reset"
+                local author = post.author or (xurl or ""):match("com/([%w_]+)/status/")
+                local homepage = ((data.meta or {}).attribution or ""):match("https?://[%w%.%-]+")
                 candidates[#candidates + 1] = {
-                    event_key = ev_key,
-                    product = "antigravity",
-                    event_kind = kind_override or (is_sched and "scheduled_reset" or "direct_reset"),
-                    is_major = not is_sched,
-                    source_name = "AGY Resets / @_mohansolo",
-                    source_url = xurl ~= "" and xurl or src.url,
+                    event_key = xid and ("x:" .. xid) or ("agy:" .. kind .. ":" .. (id ~= "" and id or ts)),
+                    product = "antigravity", event_kind = kind, is_major = not scheduled,
+                    source_name = src.name, source_home = homepage or origin(src.url),
+                    source_author = author, source_url = xurl or post.url or origin(src.url),
                     x_status_id = xid,
-                    title = is_sched and "Antigravity 官方预告即将重置" or "Antigravity 额度重置公告",
-                    raw_text = text,
-                    announced_ts = ts,
-                    preverified_structured = true,
-                    is_curated_reset = true,
+                    title = scheduled and "Antigravity 额度重置预告" or "Antigravity 额度重置",
+                    raw_text = text, announced_ts = ts,
+                    preverified_structured = true, is_curated_reset = true,
                 }
             end
-            push_agy(d.latest_reset, nil, false)
-            if type(d.scheduled_reset) == "table" then
-                push_agy(d.scheduled_reset, "scheduled_reset", true)
-            end
+            push(data.data.latest_reset, false)
+            push(data.data.scheduled_reset, true)
             return candidates
         end
 
@@ -943,7 +635,7 @@ return function(jn, common)
                 event_kind = probe_down and "status_incident" or "status_resolved",
                 is_major = probe_down and (h1 >= thresh * 2 or explicit_down),
                 stage_label = probe_down and "监测异常" or "已恢复",
-                source_name = "Entireweb DeepSeek 监控",
+                source_name = src.name,
                 source_url = src.url,
                 title = probe_down and "DeepSeek 服务状态异常（Entireweb 监测）" or "DeepSeek 服务已恢复正常（Entireweb 监测）",
                 raw_text = string.format(
@@ -1004,7 +696,7 @@ return function(jn, common)
                 is_major = unhealthy and (check_low:find("major outage", 1, true) ~= nil or check_low:find("grok is down", 1, true) ~= nil),
                 stage_label = unhealthy and "状态异常" or "已恢复",
                 components_summary = unhealthy and "Grok ⚠️状态异常" or "Grok ✅运行正常",
-                source_name = "StatusGator Grok 监测",
+                source_name = src.name,
                 source_url = src.url,
                 title = unhealthy and "Grok 服务状态异常（StatusGator 监测）" or "Grok 服务已恢复正常（StatusGator 监测）",
                 raw_text = string.format(
@@ -1021,26 +713,20 @@ return function(jn, common)
             return candidates
         end
 
-        if src.kind == "status_v2_json" then
+        if src.kind == "statuspage_json" then
             if not wants(src.product) then return candidates end
             local ok_j, data = pcall(jn.json.decode, body)
             if not (ok_j and type(data) == "table" and type(data.incidents) == "table") then
-                return candidates
+                error("缺少 incidents")
             end
-            local lookback_sec = math.max(5, common.cfg_num("lookback_minutes", 60)) * 60
+            candidates.item_count = #data.incidents
             for idx = 1, math.min(15, #data.incidents) do
                 local inc = data.incidents[idx]
                 if type(inc) == "table" then
                     local inc_id = tostring(inc.id or "")
                     local clean_link = common.trim(inc.shortlink or "")
                     if clean_link == "" and inc_id ~= "" then
-                        if src.product == "claude_status" then
-                            clean_link = "https://status.claude.com/incidents/" .. inc_id
-                        elseif src.product == "openai_status" then
-                            clean_link = "https://status.openai.com/incidents/" .. inc_id
-                        else
-                            clean_link = src.url
-                        end
+                        clean_link = origin(src.url) .. "/incidents/" .. inc_id
                     end
                     local scheme, rest = clean_link:match("^(https?://)(.+)$")
                     if scheme and rest then clean_link = scheme .. rest:gsub("//+", "/") end
@@ -1146,58 +832,12 @@ return function(jn, common)
             return candidates
         end
 
-        if src.kind == "x_gql_tweets" then
-            local tweets = M.parse_x_user_tweets_json(body, src.handle)
-            for _, tw in ipairs(tweets) do
-                if M.looks_like_reset_tweet(tw.text, src.handle) then
-                    local prod = src.product
-                    if prod == "grok" and tw.text:lower():find("grok bot", 1, true) then
-                        prod = "grok_bot"
-                    end
-                    if wants(prod) then
-                        local handle_use = tw.screen_name ~= "" and tw.screen_name or src.handle
-                        candidates[#candidates + 1] = {
-                            event_key = "x:" .. tw.id,
-                            product = prod,
-                            source_name = src.name,
-                            source_url = "https://x.com/" .. tostring(handle_use) .. "/status/" .. tw.id,
-                            x_status_id = tw.id,
-                            title = common.clip(tw.text, 120),
-                            raw_text = tw.text,
-                            announced_ts = tw.ts,
-                        }
-                    end
-                end
-            end
-            return candidates
-        end
-
-        -- 通用 RSS / Atom（fx_rss, whenaireset_rss, whenreset_rss, status_rss, deepseek_official_rss, custom_rss）
-        local items = M.parse_feed_xml(body, 15)
+        assert(body:find("<rss[%s>]") or body:find("<feed[%s>]") or body:find("<item[%s>]"), "非 RSS/Atom 内容")
+        local items = M.parse_feed_xml(body, 50)
+        candidates.item_count = #items
         for _, it in ipairs(items) do
-            if src.kind == "fx_rss" then
-                local combined = (it.title ~= "" and (it.title .. "\n") or "") .. it.desc
-                if M.looks_like_reset_tweet(combined, src.handle) then
-                    local xid = it.x_status_id or common.fnv1a_hex(it.guid or it.link or combined)
-                    local prod = src.product
-                    -- @elonmusk 发推如明确提 Grok Bot 则归为 grok_bot
-                    if prod == "grok" and combined:lower():find("grok bot", 1, true) then
-                        prod = "grok_bot"
-                    end
-                    if wants(prod) then
-                        candidates[#candidates + 1] = {
-                            event_key = "x:" .. tostring(xid),
-                            product = prod,
-                            source_name = src.name,
-                            source_url = it.x_status_url or it.link,
-                            x_status_id = it.x_status_id,
-                            title = common.clip(it.title ~= "" and it.title or combined, 120),
-                            raw_text = combined,
-                            announced_ts = it.ts,
-                        }
-                    end
-                end
-            elseif src.kind == "whenreset_rss" then
+            candidates.latest_ts = math.max(candidates.latest_ts or 0, it.ts or 0)
+            if src.kind == "whenreset_rss" then
                 local xid = it.x_status_id
                 local ev_key = xid and ("x:" .. xid) or ("wr:" .. src.product .. ":" .. common.fnv1a_hex(it.guid .. it.title))
                 local prod = src.product
@@ -1215,7 +855,6 @@ return function(jn, common)
                         title = it.title,
                         raw_text = combined,
                         announced_ts = it.ts,
-                        needs_x_lookup = (xid ~= nil),
                         is_curated_reset = true,
                     }
                 end
@@ -1229,7 +868,7 @@ return function(jn, common)
                         product = prod,
                         event_kind = kind_hint,
                         is_major = major_hint,
-                        source_name = "WhenAIReset",
+                        source_name = src.name,
                         source_url = it.x_status_id and it.x_status_url or it.link,
                         x_status_id = it.x_status_id,
                         title = it.title,
@@ -1239,7 +878,7 @@ return function(jn, common)
                         is_curated_reset = true,
                     }
                 end
-            elseif src.kind == "status_rss" or src.kind == "deepseek_official_rss" then
+            elseif src.kind == "status_rss" then
                 if wants(src.product) then
                     local clean_link = common.trim(it.link)
                     local scheme, rest = clean_link:match("^(https?://)(.+)$")
@@ -1262,11 +901,8 @@ return function(jn, common)
                     local inc_phase = (st_kind == "status_resolved") and "resolved" or "incident"
                     local lookback_sec = math.max(5, common.cfg_num("lookback_minutes", 60)) * 60
                     local rss_timeline = M.extract_status_timeline(nil, it.desc_raw, it.ts > 0 and it.ts or os.time(), lookback_sec)
-                    local detail_url = (clean_link ~= "" and clean_link:find("/incidents/", 1, true)) and clean_link or nil
-                    -- incident.io（OpenAI Status）提供每事件纯净 /feed.rss，比抓 Next.js HTML 更轻量且时间带准确 GMT
-                    if detail_url and detail_url:find("^https?://status%.openai%.com/incidents/[^/?#]+$") then
-                        detail_url = detail_url .. "/feed.rss"
-                    end
+                    local detail_url = (origin(clean_link) == origin(src.url)
+                        and clean_link:find("/incidents/", 1, true)) and clean_link or nil
                     candidates[#candidates + 1] = {
                         event_key = "st:" .. src.product .. ":" .. stage_sig,
                         incident_notify_key = "stinc:" .. src.product .. ":" .. inc_phase .. ":" .. inc_sig,
@@ -1288,22 +924,18 @@ return function(jn, common)
                         preverified_structured = true,
                     }
                 end
-            elseif src.kind == "custom_rss" then
-                local combined = (it.title ~= "" and (it.title .. "\n") or "") .. it.desc
-                -- 如果用户没在 URL 前指定产品键，则先按关键词筛一波再交给 LLM 判别
-                if src.product or M.looks_like_reset_tweet(combined, "") then
+            else
+                local combined = it.title == it.desc and it.title or (it.title .. "\n" .. it.desc)
+                local is_x = src.kind == "x_rss"
+                if (not is_x and src.product) or M.looks_like_reset_tweet(combined) then
                     local xid = it.x_status_id
-                    local ev_key = xid and ("x:" .. xid)
-                        or ("custom:" .. common.fnv1a_hex(src.url .. "|" .. (it.guid or it.link) .. "|" .. it.pub_raw))
+                    local ref = it.guid ~= "" and it.guid or (it.pub_raw .. "|" .. combined)
                     candidates[#candidates + 1] = {
-                        event_key = ev_key,
-                        product = src.product,
-                        source_name = src.name,
-                        source_url = it.x_status_url or it.link,
-                        x_status_id = xid,
-                        title = it.title,
-                        raw_text = combined,
-                        announced_ts = it.ts,
+                        event_key = xid and ("x:" .. xid) or ("rss:" .. common.fnv1a_hex(src.url .. "|" .. ref)),
+                        product = src.product, source_name = src.name,
+                        source_url = it.x_status_url or it.link, x_status_id = xid,
+                        title = common.clip(it.title ~= "" and it.title or combined, 120),
+                        raw_text = combined, announced_ts = it.ts,
                     }
                 end
             end

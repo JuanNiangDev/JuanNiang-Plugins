@@ -213,6 +213,10 @@ return function(jn, common)
 
         persist_row(ev.event_key, ev.product, ev.event_kind, ev.title, ev.source_url, ev.announced_ts, payload_json, notified)
 
+        if ev.provider_key and ev.provider_key ~= ev.event_key then
+            persist_row(ev.provider_key, "_meta", "seed", "", "", ev.announced_ts, "", false)
+        end
+
         if (ev.event_kind == "status_incident" or ev.event_kind == "status_resolved")
             and ev.incident_notify_key and ev.incident_notify_key ~= "" then
             persist_row(ev.incident_notify_key, "_meta", "incident_notified", ev.title, ev.source_url, ev.announced_ts, "", notified)

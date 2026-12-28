@@ -1,13 +1,4 @@
--- ====================================================================
--- ai_reset_monitor  多平台 AI 重置与官方状态监控插件
--- --------------------------------------------------------------------
--- 纯后台控制（config.yaml），不注册聊天指令：
---   1. 直连官方 X 时间线 RSS（fxtwitter）、官方状态页（OpenAI/Claude/DeepSeek+Entireweb降级）、
---      交叉核验聚合源（whenaireset/agyresets/whenreset）与自定义额外 RSS/RSSHub。
---   2. 冷启动自动建立基线不刷旧帖；status 状态按阶段推进实时推送。
---   3. 对涉及 X 原链的事件通过 api.fxtwitter.com/status/<id> 回源官方原文核验。
---   4. 调用 Bot LLM 做客观语义鉴真 + 活跃人格润色，支持四档风格与分群订阅覆写。
--- ====================================================================
+-- ai_reset_monitor — 纯后台配置，按订阅抓取信源并分群播报。
 
 local jn = require("jn")
 
@@ -168,8 +159,10 @@ local function build_diagnostic_summary(batch)
         "🕒 检测时间：" .. common.format_cst(os.time()),
         string.format("📡 信源统计：总计 %d 个（成功 %d / 失败 %d）",
             batch.total_sources, batch.ok_sources, batch.fail_sources),
-        "🍪 X Cookie：" .. tostring(batch.x_cookie_status or "未配置"),
+        string.format("候选 %d 条，重复 %d 条", batch.candidate_count, batch.duplicate_count),
     }
+    table.sort(batch.diagnostics)
+    for _, line in ipairs(batch.diagnostics) do lines[#lines + 1] = line end
     if #batch.errors > 0 then
         lines[#lines + 1] = "⚠️ 异常信源：" .. common.clip(table.concat(batch.errors, "；"), 300)
     end
@@ -347,16 +340,7 @@ local function enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
     if not cand.is_state_probe then
         attach_lookback_context(cand, lookback_sec, now_ts)
     end
-    local f_proxy = common.cfg_string("foreign_proxy", "")
-    if cand.needs_x_lookup and cand.x_status_id then
-        batch.pending_http = batch.pending_http + 1
-        local api_u = "https://api.fxtwitter.com/status/" .. tostring(cand.x_status_id)
-        jn.http.get_async(api_u, {
-            proxy = f_proxy,
-            headers = { ["User-Agent"] = common.UA },
-            ctx = { batch_id = batch.id, stage = "verify_x", cand = cand },
-        })
-    elseif cand.needs_status_lookup and cand.status_detail_url then
+    if cand.needs_status_lookup and cand.status_detail_url then
         batch.pending_http = batch.pending_http + 1
         jn.http.get_async(cand.status_detail_url, {
             proxy = cand.status_proxy or "",
@@ -371,79 +355,13 @@ local function enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
     end
 end
 
-local function pick_manual_sample_candidates(batch, limit)
-    local kinds_ok = enabled_event_kinds()
-    local pool = {}
-    for _, c in pairs(batch.latest_by_prod or {}) do
-        if c and not c.skip_unless_state_changed then
-            pool[#pool + 1] = c
-        end
-    end
-    table.sort(pool, function(a, b)
-        local oka = kinds_ok[a.event_kind] and 1 or 0
-        local okb = kinds_ok[b.event_kind] and 1 or 0
-        if oka ~= okb then return oka > okb end
-        return (a.announced_ts or 0) > (b.announced_ts or 0)
-    end)
-
-    local picked, used = {}, {}
-    local picked_status, picked_other = false, false
-    for idx, c in ipairs(pool) do
-        if #picked >= limit then break end
-        local is_st = (c.event_kind == "status_incident" or c.event_kind == "status_resolved")
-        if (is_st and not picked_status) or ((not is_st) and not picked_other) then
-            picked[#picked + 1] = c
-            used[idx] = true
-            if is_st then picked_status = true else picked_other = true end
-        end
-    end
-    for idx, c in ipairs(pool) do
-        if #picked >= limit then break end
-        if not used[idx] then
-            picked[#picked + 1] = c
-        end
-    end
-    return picked
-end
-
 local function finish_batch_if_ready(batch)
     if not batch or batch.finished then return end
     if batch.pending_http > 0 or batch.pending_llm > 0 then return end
 
-    if batch.is_manual and (batch.replay_hours or 0) <= 0 and not batch.manual_sample_dispatched then
-        batch.manual_sample_dispatched = true
-        local gid = batch.manual_target_gid
-        if gid and gid > 0 then
-            local samples = pick_manual_sample_candidates(batch, 2)
-            if #samples > 0 then
-                local lookback_sec = math.max(5, common.cfg_num("lookback_minutes", 60)) * 60
-                local now_ts = os.time()
-                for _, cand in ipairs(samples) do
-                    enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
-                end
-                if batch.pending_http > 0 or batch.pending_llm > 0 then
-                    return
-                end
-            else
-                enqueue_send(gid, "🩺 暂未抓到可总结的动态样本" .. common.WATERMARK, batch.manual_is_private)
-            end
-        end
-    end
-
     batch.finished = true
     state.batches[batch.id] = nil
     state.running = false
-
-    for _, f in ipairs(batch.deferred_fx_failures or {}) do
-        local hkey = f.handle and f.handle:lower() or ""
-        if hkey ~= "" and batch.xapi_ok_handles and batch.xapi_ok_handles[hkey] then
-            jn.log.info(string.format("[%s] fxtwitter 备用源失败（已由 X Cookie 直连覆盖）: %s",
-                common.PLUGIN_NAME, tostring(f.emsg)))
-        else
-            batch.errors[#batch.errors + 1] = f.emsg
-            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 抓取失败: " .. tostring(f.emsg))
-        end
-    end
 
     if batch.is_manual then
         local gid = batch.manual_target_gid
@@ -457,8 +375,7 @@ local function finish_batch_if_ready(batch)
                 jn.log.info(string.format("[%s] 手动回放测试完成 target=%s:%d replayed=%d",
                     common.PLUGIN_NAME, batch.manual_is_private and "private" or "group", gid, batch.replayed_count or 0))
             else
-                jn.log.info(string.format("[%s] 手动抽样总结已加入发送队列 target=%s:%d sent=%d",
-                    common.PLUGIN_NAME, batch.manual_is_private and "private" or "group", gid, batch.replayed_count or 0))
+                enqueue_send(gid, build_diagnostic_summary(batch), batch.manual_is_private)
             end
         else
             jn.log.warn("[" .. common.PLUGIN_NAME .. "] manual_trigger 完成，但未配置 test_group 或 group_subscriptions")
@@ -622,6 +539,11 @@ submit_candidate_to_llm = function(batch, cand)
         return
     end
 
+    if cand.localized and not batch.need_persona then
+        finalize_llm_fallback(batch, cand)
+        return
+    end
+
     if not jn.llm or not jn.llm.available or not jn.llm.available() or not jn.llm.chat_async then
         finalize_llm_fallback(batch, cand)
         return
@@ -724,25 +646,20 @@ local function prepare_state_probe_transition(cand, now_ts)
     return true
 end
 
-local function process_source_candidates(batch, src, body)
+local function process_source_candidates(batch, src, candidates)
     local seed_key = "seed:" .. src.id
     local is_seeded = store.has_seen(seed_key)
     local skip_cold = common.cfg_bool("cold_start_skip_history", true) and (not is_seeded)
 
     local replay_mode = batch.is_manual and (batch.replay_hours or 0) > 0
-    local needed_for_extract = batch.needed_products
-    local include_all = batch.is_manual
-    if replay_mode and batch.manual_target_gid then
-        for _, sub in ipairs(batch.subs) do
-            if sub.group_id == batch.manual_target_gid then
-                needed_for_extract = sub.products
-                include_all = false
-                break
-            end
-        end
-    end
-
-    local candidates = sources.extract_candidates(src, body, needed_for_extract, include_all)
+    local count = candidates.item_count or #candidates
+    local newest = candidates.latest_ts or 0
+    for _, c in ipairs(candidates) do newest = math.max(newest, c.announced_ts or 0) end
+    local stamp = newest > 0 and ("，最新 " .. common.format_cst(newest)) or ""
+    local empty = count == 0 and src.kind == "x_rss"
+    batch.diagnostics[#batch.diagnostics + 1] = string.format("%s %s · %d 条%s%s",
+        empty and "⚠️" or "✅", src.name, count, stamp, empty and "，空时间线" or "")
+    if empty then return end
     batch.candidate_count = batch.candidate_count + #candidates
 
     -- 记录各产品最新快照，供 manual_trigger 汇总展示
@@ -753,10 +670,6 @@ local function process_source_candidates(batch, src, body)
                 batch.latest_by_prod[c.product] = c
             end
         end
-    end
-
-    if batch.is_manual and not replay_mode then
-        return
     end
 
     if not batch.is_manual and not is_seeded then
@@ -783,30 +696,23 @@ local function process_source_candidates(batch, src, body)
         end
     end
 
-    local function mark_batch_seen(cand, slot_key)
-        batch.seen_in_batch[cand.event_key] = cand.is_curated_reset and "curated" or "raw"
-        if slot_key then batch.seen_slots[slot_key] = true end
+    local function mark_batch_seen(cand)
+        batch.seen_in_batch[cand.event_key] = true
     end
 
     for _, cand in ipairs(candidates) do
-        local slot_key = nil
-        -- 分钟级产品+时间戳签名，用于跨源去重（fxtwitter vs agyresets vs whenaireset）
-        if cand.product and (cand.announced_ts or 0) > 0
-            and cand.event_kind ~= "status_incident" and cand.event_kind ~= "status_resolved" then
-            slot_key = cand.product .. ":" .. tostring(math.floor(cand.announced_ts / 60))
-        end
-
         local dup_in_batch = batch.seen_in_batch[cand.event_key]
-            or (slot_key and batch.seen_slots[slot_key])
-
         if dup_in_batch then
+            batch.duplicate_count = batch.duplicate_count + 1
             -- 同轮若 X 原帖已触发检验、结构化聚合源后到，保留后者作为首判 unrelated 的同轮复核兜底
             stash_curated_fallback(cand)
         else
             local inc_key = status_dedup_incident and cand.incident_notify_key or nil
             local res_key = cand.resolved_once_key
-            if replay_mode then
-                mark_batch_seen(cand, slot_key)
+            if batch.is_manual and not replay_mode then
+                mark_batch_seen(cand)
+            elseif replay_mode then
+                mark_batch_seen(cand)
                 if not cand.is_state_probe then
                     local dup_inc = (inc_key and batch.seen_incidents[inc_key])
                         or (res_key and batch.seen_incidents[res_key])
@@ -817,7 +723,7 @@ local function process_source_candidates(batch, src, body)
                     end
                 end
             elseif skip_cold then
-                mark_batch_seen(cand, slot_key)
+                mark_batch_seen(cand)
                 -- 冷启动首轮：写入基线标记，防止旧帖子全部在群里刷屏
                 if cand.is_state_probe and cand.probe_key then
                     local pstate = (cand.probe_state == "outage") and "outage" or "normal"
@@ -839,18 +745,18 @@ local function process_source_candidates(batch, src, body)
                 end
             elseif cand.is_state_probe and cand.probe_key then
                 if prepare_state_probe_transition(cand, now_ts) and not store.has_seen(cand.event_key) then
-                    mark_batch_seen(cand, slot_key)
+                    mark_batch_seen(cand)
                     enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
                 end
             else
-                local seen_already = store.has_seen(cand.event_key)
+                local seen_already = store.has_seen(cand.event_key) or (cand.provider_key and store.has_seen(cand.provider_key))
                 local rescue_key = (cand.preverified_structured and "rescued:struct:" or "rescued:agg:") .. tostring(cand.event_key)
                 local can_rescue = seen_already
                     and (cand.is_curated_reset == true)
                     and store.is_unrelated_unnotified(cand.event_key)
                     and not store.has_seen(rescue_key)
                 if (not seen_already) or can_rescue then
-                    mark_batch_seen(cand, slot_key)
+                    mark_batch_seen(cand)
                     local already_resolved = res_key and (batch.seen_incidents[res_key] or store.has_seen(res_key))
                     local suppressed_stage = inc_key and (batch.seen_incidents[inc_key] or store.has_seen(inc_key))
                     local cutoff_sec = can_rescue and math.max(fresh_cutoff_sec, 180 * 60) or fresh_cutoff_sec
@@ -902,60 +808,73 @@ local function process_source_candidates(batch, src, body)
     end
 end
 
--- --------------------------------------------------------------------
--- X Cookie 官方 GraphQL 辅助（queryId 缓存 + rest_id 缓存）
--- --------------------------------------------------------------------
-local function get_cached_x_qids()
-    if not (jn.cache and jn.cache.get) then return nil end
-    local ok, cached = pcall(jn.cache.get, "x_gql_qids")
-    if ok and type(cached) == "table" and cached.UserByScreenName and cached.UserTweets then
-        local ts = tonumber(cached.ts) or 0
-        if ts > 0 and (os.time() - ts) < 43200 then
-            return cached
+-- 一轮收齐后优先应用已有基线和结构化信源，结果不受异步返回顺序影响。
+local function apply_feeds(batch)
+    table.sort(batch.feeds, function(a, b)
+        if a.cold ~= b.cold then return not a.cold end
+        if a.priority ~= b.priority then return a.priority > b.priority end
+        return a.index < b.index
+    end)
+    for _, feed in ipairs(batch.feeds) do
+        process_source_candidates(batch, feed.src, feed.items)
+    end
+end
+
+local function accept_feed(batch, src, body, reason)
+    local ok, items = false, reason
+    if body then
+        ok, items = pcall(sources.extract_candidates, src, body, batch.needed_products, batch.fetch_all)
+    end
+    if not ok then
+        batch.fail_sources = batch.fail_sources + 1
+        local msg = src.name .. " (" .. tostring(items) .. ")"
+        batch.errors[#batch.errors + 1] = msg
+        jn.log.warn("[" .. common.PLUGIN_NAME .. "] 信源失败 " .. msg)
+        return
+    end
+    batch.ok_sources = batch.ok_sources + 1
+    local priority = { agy_json = 4, whenreset_json = 3, whenaireset_rss = 2, whenreset_rss = 1 }
+    batch.feeds[#batch.feeds + 1] = {
+        src = src, items = items, index = src.index, priority = priority[src.kind] or 0,
+        cold = not batch.is_manual and common.cfg_bool("cold_start_skip_history", true)
+            and not store.has_seen("seed:" .. src.id),
+    }
+end
+
+-- 共享同一 URL 的请求，手动检测和状态联动也遵守 WhenReset 的五分钟间隔。
+local snapshots = {}
+local function request_feeds(batch, list)
+    local requests = {}
+    for i, src in ipairs(list) do
+        src.index = i
+        local request = requests[src.url] or { sources = {} }
+        requests[src.url] = request
+        request.sources[#request.sources + 1] = src
+        if src.kind == "whenreset_json" then
+            request.key = "wr:snapshot:" .. common.fnv1a_hex(src.url)
         end
     end
-    return nil
-end
-
-local function invalidate_x_qids()
-    if jn.cache and jn.cache.set then
-        pcall(jn.cache.set, "x_gql_qids", { ts = 0 }, 1)
-    end
-end
-
-local function dispatch_x_target(batch, tgt, qids)
-    local cached_uid = nil
-    if jn.cache and jn.cache.get then
-        local ok, uobj = pcall(jn.cache.get, "x_uid:" .. tgt.handle:lower())
-        if ok and type(uobj) == "table" and uobj.rest_id and uobj.rest_id ~= "" then
-            cached_uid = tostring(uobj.rest_id)
+    for url, request in pairs(requests) do
+        local key = request.key
+        local old = key and (snapshots[key] or (jn.cache and jn.cache.get(key)))
+        if old and old.until_ts > os.time() then
+            for _, src in ipairs(request.sources) do
+                accept_feed(batch, src, old.body, old.reason)
+            end
+        else
+            local id, err = jn.http.get_async(url, {
+                proxy = request.sources[1].proxy,
+                headers = { ["User-Agent"] = common.UA },
+                ctx = { batch_id = batch.id, stage = "feed", request = request },
+            })
+            if id and id ~= 0 then
+                batch.pending_http = batch.pending_http + 1
+            else
+                for _, src in ipairs(request.sources) do accept_feed(batch, src, nil, err) end
+            end
         end
     end
-    batch.pending_http = batch.pending_http + 1
-    if cached_uid then
-        jn.http.get_async(sources.build_user_tweets_url(qids.UserTweets, cached_uid, 15), {
-            proxy = tgt.proxy or "",
-            headers = sources.x_api_headers(batch.x_auth),
-            ctx = { batch_id = batch.id, stage = "feed", src = tgt, fb_idx = 0 },
-        })
-    else
-        jn.http.get_async(sources.build_user_by_screen_name_url(qids.UserByScreenName, tgt.handle), {
-            proxy = tgt.proxy or "",
-            headers = sources.x_api_headers(batch.x_auth),
-            ctx = { batch_id = batch.id, stage = "x_uid", src = tgt },
-        })
-    end
-end
-
-local function mark_x_targets_failed(batch, reason)
-    batch.x_cookie_status = reason
-    local n = #(batch.x_targets or {})
-    if n > 0 then
-        batch.fail_sources = batch.fail_sources + n
-        batch.errors[#batch.errors + 1] = "X Cookie(" .. reason .. ")"
-    end
-    jn.log.warn(string.format("[%s] X Cookie 直连失败（影响 %d 个账号）: %s",
-        common.PLUGIN_NAME, n, reason))
+    if batch.pending_http == 0 then apply_feeds(batch) end
 end
 
 -- --------------------------------------------------------------------
@@ -1013,18 +932,10 @@ start_poll = function(is_manual, scope, trigger_reason)
         if not found_sub then fetch_all = true end
     end
 
-    local src_list = sources.build_source_list(needed, fetch_all, scope)
-    local want_x = (scope == "all" or scope == "x")
-    local raw_xcookie = common.cfg_string("x_cookies", "")
-    local x_auth = want_x and common.parse_x_cookies(raw_xcookie) or nil
-    local x_targets = (want_x and x_auth) and sources.build_x_targets(needed, fetch_all) or {}
-
-    if #src_list == 0 and #x_targets == 0 then
-        if is_manual then
-            jn.log.warn("[" .. common.PLUGIN_NAME .. "] 手动诊断未找到启用的信源")
-        end
-        return
-    end
+    local src_list, errors = sources.build_source_list(needed, fetch_all, scope)
+    for _, msg in ipairs(errors) do jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. msg) end
+    if #src_list == 0 and not is_manual then return end
+    if #src_list == 0 then errors[#errors + 1] = "未配置匹配的信源，请参考插件 README" end
 
     store.init()
 
@@ -1035,17 +946,6 @@ start_poll = function(is_manual, scope, trigger_reason)
             need_persona = true
             break
         end
-    end
-
-    local x_cookie_status = "未配置（仅使用免登录公开源）"
-    if not want_x then
-        x_cookie_status = "本轮仅轮询状态页"
-    elseif raw_xcookie ~= "" and not x_auth then
-        x_cookie_status = "格式无效（缺少 auth_token 或 ct0）"
-    elseif x_auth then
-        x_cookie_status = (#x_targets > 0)
-            and string.format("已启用（直连 %d 个官方 X 账号）", #x_targets)
-            or "已配置（已按开关/订阅裁剪跳过）"
     end
 
     local bid = state.next_batch_id
@@ -1066,27 +966,20 @@ start_poll = function(is_manual, scope, trigger_reason)
         need_persona = need_persona,
         pending_http = 0,
         pending_llm = 0,
-        total_sources = #src_list + #x_targets,
+        total_sources = #src_list,
         ok_sources = 0,
         fail_sources = 0,
-        errors = {},
+        fetch_all = fetch_all, feeds = {},
+        errors = errors, diagnostics = {}, duplicate_count = 0,
         candidate_count = 0,
         llm_count = 0,
         seen_in_batch = {},
-        seen_slots = {},
         seen_incidents = {},
         curated_fallbacks = {},
-        xapi_ok_handles = {},
-        deferred_fx_failures = {},
         baseline_marks = {},
         suppressed_marks = {},
         seed_marks = {},
         latest_by_prod = {},
-        x_auth = x_auth,
-        x_targets = x_targets,
-        x_qids = x_auth and get_cached_x_qids() or nil,
-        x_cookie_status = x_cookie_status,
-        x_auth_warned = false,
         finished = false,
     }
     state.batches[bid] = batch
@@ -1103,70 +996,8 @@ start_poll = function(is_manual, scope, trigger_reason)
         end
     end
 
-    for _, src in ipairs(src_list) do
-        batch.pending_http = batch.pending_http + 1
-        jn.http.get_async(src.url, {
-            proxy = src.proxy or "",
-            headers = {
-                ["User-Agent"] = common.UA,
-                ["Accept"] = "application/rss+xml, application/atom+xml, application/xml, application/json, text/html;q=0.9, */*;q=0.8",
-            },
-            ctx = { batch_id = bid, stage = "feed", src = src, fb_idx = 0 },
-        })
-    end
-
-    if #x_targets > 0 then
-        if batch.x_qids then
-            for _, tgt in ipairs(x_targets) do
-                dispatch_x_target(batch, tgt, batch.x_qids)
-            end
-        else
-            batch.pending_http = batch.pending_http + 1
-            jn.http.get_async("https://x.com/home", {
-                proxy = common.cfg_string("foreign_proxy", ""),
-                headers = {
-                    ["User-Agent"] = common.UA,
-                    ["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                    ["Accept-Language"] = "en-US,en;q=0.9",
-                    ["Cookie"] = x_auth.cookie_header,
-                },
-                ctx = { batch_id = bid, stage = "x_home" },
-            })
-        end
-    end
-end
-
--- --------------------------------------------------------------------
--- 异步 HTTP 回调
--- --------------------------------------------------------------------
-local function merge_verified_x_text(cand, text)
-    if cand.is_curated_reset and cand.title and cand.title ~= "" and not text:find(cand.title, 1, true) then
-        return "聚合源标注: " .. tostring(cand.title) .. "\nX 原帖全文: " .. text
-    end
-    return text
-end
-
-local function apply_fxtwitter_tweet(cand, body)
-    local ok, parsed = pcall(jn.json.decode, body)
-    if not (ok and type(parsed) == "table" and type(parsed.tweet) == "table") then
-        return false
-    end
-    local tw = parsed.tweet
-    local author = type(tw.author) == "table" and tw.author or {}
-    local screen = tostring(author.screen_name or "")
-    local text = common.trim(tw.text or "")
-    if text == "" then return false end
-    cand.raw_text = merge_verified_x_text(cand, text)
-    if screen ~= "" then
-        cand.source_name = "@" .. screen .. " (X 官方原帖)"
-    end
-    if tw.url and tw.url ~= "" then
-        cand.source_url = tw.url
-    end
-    if screen:lower() == "bot" then
-        cand.product = "grok_bot"
-    end
-    return true
+    request_feeds(batch, src_list)
+    finish_batch_if_ready(batch)
 end
 
 function on_http_response(req_id, ctx, result, err)
@@ -1179,167 +1010,19 @@ function on_http_response(req_id, ctx, result, err)
     local body = (type(result) == "table" and type(result.body) == "string") and result.body or ""
     local ok_resp = (not err) and (status >= 200 and status < 300) and (body ~= "")
 
-    if ctx.stage == "x_home" then
-        if ok_resp then
-            local main_url = sources.extract_main_js_url(body)
-            if main_url then
-                batch.pending_http = batch.pending_http + 1
-                jn.http.get_async(main_url, {
-                    proxy = common.cfg_string("foreign_proxy", ""),
-                    headers = { ["User-Agent"] = common.UA },
-                    ctx = { batch_id = batch.id, stage = "x_main_js" },
-                })
-            else
-                mark_x_targets_failed(batch, "未解析到 X JS 入口（可能 Cookie 已失效）")
-            end
-        else
-            mark_x_targets_failed(batch, tostring(err or ("HTTP " .. status)))
+    if ctx.stage == "feed" then
+        local req = ctx.request
+        local reason = err or ("HTTP " .. status)
+        if req.key then
+            local ttl = ok_resp and 300 or 600
+            local snapshot = { until_ts = os.time() + ttl, body = ok_resp and body or nil, reason = reason }
+            snapshots[req.key] = snapshot
+            if jn.cache then jn.cache.set(req.key, snapshot, ttl) end
         end
-    elseif ctx.stage == "x_main_js" then
-        if ok_resp then
-            local qids = sources.extract_gql_query_ids(body)
-            if qids.UserByScreenName and qids.UserTweets then
-                if jn.cache and jn.cache.set then
-                    pcall(jn.cache.set, "x_gql_qids", {
-                        ts = os.time(),
-                        UserByScreenName = qids.UserByScreenName,
-                        UserTweets = qids.UserTweets,
-                        TweetResultByRestId = qids.TweetResultByRestId or "",
-                    }, 43200)
-                end
-                batch.x_qids = qids
-                for _, tgt in ipairs(batch.x_targets or {}) do
-                    dispatch_x_target(batch, tgt, qids)
-                end
-            else
-                mark_x_targets_failed(batch, "main.js 中未提取到 GraphQL queryId")
-            end
-        else
-            mark_x_targets_failed(batch, "拉取 main.js 失败(" .. tostring(err or ("HTTP " .. status)) .. ")")
+        for _, src in ipairs(req.sources) do
+            accept_feed(batch, src, ok_resp and body or nil, reason)
         end
-    elseif ctx.stage == "x_uid" then
-        local src = ctx.src
-        local rid = ok_resp and sources.extract_x_user_rest_id(body) or nil
-        if rid and batch.x_qids and batch.x_qids.UserTweets then
-            if jn.cache and jn.cache.set then
-                pcall(jn.cache.set, "x_uid:" .. src.handle:lower(), { rest_id = rid, ts = os.time() }, 604800)
-            end
-            batch.pending_http = batch.pending_http + 1
-            jn.http.get_async(sources.build_user_tweets_url(batch.x_qids.UserTweets, rid, 15), {
-                proxy = src.proxy or "",
-                headers = sources.x_api_headers(batch.x_auth),
-                ctx = { batch_id = batch.id, stage = "feed", src = src, fb_idx = 0 },
-            })
-        else
-            if status == 400 or status == 404 or status == 422 then invalidate_x_qids() end
-            if (status == 401 or status == 403) and not batch.x_auth_warned then
-                batch.x_auth_warned = true
-                batch.x_cookie_status = "已失效 (HTTP " .. status .. ")"
-                jn.log.warn("[" .. common.PLUGIN_NAME .. "] X Cookie 已失效或被拒(HTTP " .. status .. ")，请及时更新")
-            end
-            batch.fail_sources = batch.fail_sources + 1
-            batch.errors[#batch.errors + 1] = string.format("%s(%s)", src.name, tostring(err or ("HTTP " .. status)))
-        end
-    elseif ctx.stage == "feed" then
-        local src = ctx.src
-        if ok_resp then
-            batch.ok_sources = batch.ok_sources + 1
-            if src.kind == "x_gql_tweets" and src.handle and src.handle ~= "" then
-                batch.xapi_ok_handles[src.handle:lower()] = true
-            end
-            local ok_proc, perr = pcall(process_source_candidates, batch, src, body)
-            if not ok_proc then
-                jn.log.warn(string.format("[%s] 解析源 %s 异常: %s",
-                    common.PLUGIN_NAME, src.name, tostring(perr)))
-            end
-        else
-            if src.kind == "x_gql_tweets" then
-                if status == 400 or status == 404 or status == 422 then invalidate_x_qids() end
-                if (status == 401 or status == 403) and not batch.x_auth_warned then
-                    batch.x_auth_warned = true
-                    batch.x_cookie_status = "已失效 (HTTP " .. status .. ")"
-                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] X Cookie 已失效或被拒(HTTP " .. status .. ")，请及时更新")
-                end
-            elseif src.kind == "fx_rss" and not ctx.fx_retried then
-                batch.pending_http = batch.pending_http + 1
-                local rid = jn.http.get_async(src.url, {
-                    proxy = src.proxy or "",
-                    headers = {
-                        ["User-Agent"] = common.UA,
-                        ["Accept"] = "application/rss+xml, application/atom+xml, application/xml, application/json, text/html;q=0.9, */*;q=0.8",
-                    },
-                    ctx = { batch_id = batch.id, stage = "feed", src = src, fb_idx = ctx.fb_idx or 0, fx_retried = true },
-                })
-                if rid and rid ~= 0 then
-                    return
-                end
-                batch.pending_http = math.max(0, batch.pending_http - 1)
-            end
-            local fb_idx = (ctx.fb_idx or 0) + 1
-            if src.fallback_urls and src.fallback_urls[fb_idx] then
-                local fb = src.fallback_urls[fb_idx]
-                local next_src = {
-                    id = src.id,
-                    kind = fb.kind,
-                    product = src.product,
-                    name = src.name .. " -> Fallback#" .. tostring(fb_idx),
-                    url = fb.url,
-                    fallback_urls = src.fallback_urls,
-                    proxy = fb.proxy or "",
-                }
-                batch.pending_http = batch.pending_http + 1
-                jn.log.info(string.format("[%s] %s 请求失败(%s)，切换备用源: %s",
-                    common.PLUGIN_NAME, src.url, tostring(err or ("HTTP " .. status)), fb.url))
-                jn.http.get_async(next_src.url, {
-                    proxy = next_src.proxy,
-                    headers = { ["User-Agent"] = common.UA },
-                    ctx = { batch_id = batch.id, stage = "feed", src = next_src, fb_idx = fb_idx },
-                })
-            else
-                batch.fail_sources = batch.fail_sources + 1
-                local emsg = string.format("%s(%s)", src.name, tostring(err or ("HTTP " .. status)))
-                if src.kind == "fx_rss" then
-                    batch.deferred_fx_failures[#batch.deferred_fx_failures + 1] = {
-                        handle = src.handle,
-                        emsg = emsg,
-                    }
-                else
-                    batch.errors[#batch.errors + 1] = emsg
-                    jn.log.warn("[" .. common.PLUGIN_NAME .. "] 抓取失败: " .. emsg)
-                end
-            end
-        end
-    elseif ctx.stage == "verify_x" then
-        local cand = ctx.cand
-        local applied = ok_resp and apply_fxtwitter_tweet(cand, body)
-        local can_x_gql = (not applied) and batch.x_auth and cand.x_status_id
-            and batch.x_qids and batch.x_qids.TweetResultByRestId and batch.x_qids.TweetResultByRestId ~= ""
-        if can_x_gql then
-            batch.pending_http = batch.pending_http + 1
-            jn.http.get_async(sources.build_tweet_detail_url(batch.x_qids.TweetResultByRestId, cand.x_status_id), {
-                proxy = common.cfg_string("foreign_proxy", ""),
-                headers = sources.x_api_headers(batch.x_auth),
-                ctx = { batch_id = batch.id, stage = "verify_x_gql", cand = cand },
-            })
-        else
-            submit_candidate_to_llm(batch, cand)
-        end
-    elseif ctx.stage == "verify_x_gql" then
-        local cand = ctx.cand
-        if ok_resp then
-            local tw = sources.parse_x_tweet_detail_json(body)
-            if tw and tw.text ~= "" then
-                cand.raw_text = merge_verified_x_text(cand, tw.text)
-                if tw.screen_name ~= "" then
-                    cand.source_name = "@" .. tw.screen_name .. " (X Cookie 回源)"
-                    cand.source_url = "https://x.com/" .. tw.screen_name .. "/status/" .. tw.id
-                    if tw.screen_name:lower() == "bot" then
-                        cand.product = "grok_bot"
-                    end
-                end
-            end
-        end
-        submit_candidate_to_llm(batch, cand)
+        if batch.pending_http == 0 then apply_feeds(batch) end
     elseif ctx.stage == "verify_status" then
         local cand = ctx.cand
         if ok_resp then
