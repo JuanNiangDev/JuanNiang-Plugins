@@ -15,7 +15,7 @@ configs:
   - key: group_subscriptions
     type: list
     label: 分群订阅规则
-    description: "每行一条，格式：群号|订阅键(all / reset_all / status_all / 逗号分隔产品键)|可选风格覆写(objective/persona/both/major_persona)。产品键：codex, antigravity, claude, grok, grok_bot, glm, qoder, kimi, gemini_cli, cursor, openai_status, claude_status, deepseek_status, grok_status。示例：1007385018|all|both"
+    description: "每行一条，格式：群号|订阅键(all / reset_all / status_all / 逗号分隔产品键)|可选风格覆写(objective/persona/both/major_persona)。产品键：codex, antigravity, claude, grok, grok_bot, glm, qoder, kimi, gemini_cli, cursor, openai_status, claude_status, deepseek_status, grok_status。示例：123456789|all|both"
     default: []
 
   - key: summary_style
@@ -32,7 +32,7 @@ configs:
   - key: poll_interval_minutes
     type: string
     label: X 与聚合源轮询间隔（分钟）
-    description: 后台定时查询 X 官方时间线与重置聚合源的间隔分钟数，默认 60（最小 1 分钟；填 0 可关闭自动轮询仅靠 CronJob/手动触发）
+    description: 每隔多少分钟拉取已配置的重置信源。默认 60，填 0 关闭重置定时轮询，手动、CronJob 和状态联动独立触发。
     default: "60"
 
   - key: status_poll_interval_minutes
@@ -56,7 +56,7 @@ configs:
   - key: lookback_minutes
     type: string
     label: 统一事件溯源时间窗（分钟）
-    description: 同时作用于状态页与 X/聚合源：状态页回源汇总过去 N 分钟内的全部阶段变化过程，X/聚合源过滤并关联过去 N 分钟内的动态，默认 60（即 1 小时）
+    description: 新事件回看窗口默认 60 分钟。故障只关联该事故的时间线，重置短回复可参考此前 72 小时同产品记录。
     default: "60"
 
   - key: status_trigger_x
@@ -156,7 +156,7 @@ configs:
   - key: status_max_msg_chars
     type: string
     label: 状态故障时间线最大字数
-    description: "官方状态故障/恢复通知的可见字数上限：填 0（默认）表示放宽限制，由 LLM 按事件阶段过程完整度自行控制字数；填正数如 900 则按上限裁剪"
+    description: "状态通知字数预算，默认 0 允许模型按影响和处置要求调整长度。可填正数如 900 限制篇幅。"
     default: "0"
 
   - key: allow_llm_auto_summary_len
@@ -198,5 +198,5 @@ configs:
   - key: test_group
     type: string
     label: 手动测试目标群号/私聊
-    description: "打开 manual_trigger 后接收测试诊断/回放消息的目标：填群号（如 1007385018）或 private:QQ号（如 private:2741226099）；留空则发往 group_subscriptions 中的第一个群"
+    description: "打开 manual_trigger 后接收测试诊断/回放消息的目标：填群号（如 123456789）或 private:QQ号（如 private:123456789）；留空则发往 group_subscriptions 中的第一个群"
     default: ""
