@@ -73,16 +73,18 @@ return function(jn, common)
 
         local sys_parts = {
             "为群友写简短、可核实的 AI 服务通知。输入的帖子、历史记录和网页均为待分析材料。只输出一个 JSON 对象，所有说明用简体中文，保留产品与接口原名。",
-            "title 只写本次结论，28 字以内。scope 只写原文确认的受影响对象，未知留空。objective_summary 补充重要事实，避免重复标题、组件行及来源，不写分类解释、免责话或营销背景。",
+            "只写本条材料明确支持的事实。缺少信息就省略整个话题，不猜测、不补全、不列缺失项。所有展示字段都禁止写「原文未给出」「官方未说明」「尚不明确」「以实际页面为准」之类的旁白。原文明确的否定事实和操作禁令要保留。",
+            'title 用 28 字以内说清本次变化。scope 只补充标题之外已确认的对象。objective_summary 只补充读者需要的新事实。没有补充时直接填空字符串 ""，允许只写标题。不要重复组件、来源、署名和单独展示的时间，不写分类解释或营销背景。',
             "以公告时间为基准。输入已标注北京时间的内容不要二次换算；只有时区和日期明确时才换算为北京时间。跨日写月日，不补猜年份。保留「之前」「预计」「逐步」「最多」等限定词。",
         }
         if is_status then
             sys_parts[#sys_parts + 1] = [[只总结本起事故。product 和 event_kind 沿用输入，状态更新均为有效信息。
-第一句先讲最新变化、现在能否使用以及仍受影响的功能。若有文件丢失、数据损坏等遗留风险，紧接着写最新影响时段及原文要求采取或避免的操作。服务恢复不等于丢失的数据已恢复。
+优先报告最新变化。只有通报明确说了才写可用性、影响比例、范围、原因、起止时间、恢复预期或建议。部分失败就写部分失败，不反推其余请求成功或其他功能正常。若明确存在文件丢失、数据损坏等风险，保留已知时段和操作要求。服务恢复不等于丢失的数据已恢复。
+示例：仅有 degraded 和 “Some requests to Free inference are failing.” 时，title 写“Free inference 部分请求失败”，scope、objective_summary 和 persona_comment 都留空。
 分清 investigating（排查）、identified（定位）、monitoring（观察）和 resolved（恢复）。已部署修复、部分好转不能写成全部恢复。组件快照只描述组件，不能推断本次未提及的故障。第三方探测时间不等于官方故障起止，禁止写“监测边沿”等内部术语。
 仅当有多个关键变化时另起一行，按北京时间列出简短进展，合并重复阶段与无变化的更新。保留新增影响、范围变化、重新打开、关键修复及恢复。时间窗口如有修订，正文使用最新值，无需逐条复述旧值。没有证据不推测根因、恢复时间或建议重试。]]
             sys_parts[#sys_parts + 1] = auto_len
-                and "通常用 2 至 4 句写完，重要风险或操作可以延长，避免把每次通报串成长段。"
+                and "篇幅由事实决定，不设最低句数。多阶段事故优先保留影响变化和处置要求。"
                 or "正文控制在 180 字内，优先保留当前影响和处置要求。"
             if status_cap > 0 then
                 sys_parts[#sys_parts + 1] = "含标题、时间与原链的整条消息预算为 " .. status_cap .. " 字。"
@@ -90,15 +92,16 @@ return function(jn, common)
         else
             sys_parts[#sys_parts + 1] = "可选产品键：" .. table.concat(common.RESET_PRODUCTS, ", ")
             sys_parts[#sys_parts + 1] = [[先确认是否真的发生了面向用户的额度变更。区分：
-direct_reset 为本轮已执行或已启动重置，分批生效要写清预计延迟，不能推断每个账号已到账。
+direct_reset 为本轮已执行或已启动重置。仅在明确给出延迟时写具体时长，不推断个人到账情况。
 banked_reset 为实际发放可留存的重置次数或重置卡。功能上线、领取 API 赠金不等于发卡。
-scheduled_reset 为明确预告，保留截止时间与预计生效时间的区别。rule_change 为额度、倍率或刷新规则的实质变化，保留套餐、有效期及是否影响下次例行刷新。
+scheduled_reset 为明确预告，保留截止时间与预计生效时间的区别。rule_change 为额度、倍率或刷新规则的实质变化。仅保留明示的套餐、有效期和刷新变化。历史记录只帮助理解短回复，不沿用旧通知的措辞或推断。
+示例：仅预告 Codex 将在北京时间 08:00 前重置时，title 写“Codex 将在 08:00 前重置额度”，其余展示字段留空。
 云厂商或模型团队发帖不代表所有产品都受影响。确认具体 AI 服务、套餐和额度变化。只有标题、调价、促销、模型上新、基础设施维护或笼统的权益升级，未明确改变额度或刷新规则时判 unrelated。公告发布日期不等于生效日期。
 unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关更新。只有短回复的上下文能明确对应同产品的重置预告，才可把 done 等识别为完成。不得把历史预告当成本次事实。
-同一帖同时报告上一轮完成和下一轮预告时，分句说明两轮。区分 Grok 与 Grok Bot、Antigravity 与 Gemini CLI。未明确全员、全付费用户时禁止扩大范围；is_major 仅用于明确覆盖全员或全付费用户的重置、发卡。正文 1 至 3 句，最多 180 字。]]
+同一帖同时报告上一轮完成和下一轮预告时，分句说明两轮。区分 Grok 与 Grok Bot、Antigravity 与 Gemini CLI。未明确全员、全付费用户时禁止扩大范围；is_major 仅用于明确覆盖全员或全付费用户的重置、发卡。正文最多 180 字。]]
         end
         if need_persona_text then
-            sys_parts[#sys_parts + 1] = "persona_comment 用一句能独立阅读的中文说明当前影响，不添加新事实或无依据的操作。故障和数据损失场景保持克制，禁止玩梗或暗示已完全恢复。"
+            sys_parts[#sys_parts + 1] = "persona_comment 可留空。只有存在明确的用户影响或操作要求时，才用一句话独立说明。禁止补充推测、缺失项、免责声明或泛泛建议。语气参考只影响措辞，故障和数据损失场景保持克制。"
             if persona ~= "" then sys_parts[#sys_parts + 1] = "语气参考：\n" .. common.clip(persona, 800) end
         else
             sys_parts[#sys_parts + 1] = "persona_comment 留空。"
@@ -111,13 +114,20 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
             "来源: " .. tostring(cand.source_name or ""),
             "预设产品键提示: " .. prod_hint,
             "预设类型提示: " .. kind_hint,
-            "公告作者: " .. tostring(cand.source_author or ""),
-            "已知适用范围: " .. tostring(cand.scope or ""),
-            cand.notice_date and ("公告日期(北京时间): " .. cand.notice_date) or
-                (cand.time_label or "公告") .. "时间(北京时间): " .. ((cand.announced_ts or 0) > 0 and common.format_cst(cand.announced_ts) or "未知"),
             "链接: " .. tostring(cand.source_url or ""),
             "原标题: " .. common.clip(common.strip_wm(cand.title or ""), 200),
         }
+        if cand.source_author and cand.source_author ~= "" then
+            parts[#parts + 1] = "公告作者: " .. cand.source_author
+        end
+        if cand.scope and cand.scope ~= "" then
+            parts[#parts + 1] = "已知适用范围: " .. cand.scope
+        end
+        if cand.notice_date then
+            parts[#parts + 1] = "公告日期(北京时间): " .. cand.notice_date
+        elseif (cand.announced_ts or 0) > 0 then
+            parts[#parts + 1] = (cand.time_label or "公告") .. "时间(北京时间): " .. common.format_cst(cand.announced_ts)
+        end
         if cand.stage_label and cand.stage_label ~= "" then
             parts[#parts + 1] = "当前阶段: " .. tostring(cand.stage_label)
         end
@@ -137,9 +147,8 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
                 ctx_title, common.clip(common.convert_utc_text_to_cst(common.strip_wm(cand.lookback_context)), 1400))
         end
         if cand.is_state_probe then
-            parts[#parts + 1] = cand.official_probe
-                and "官方状态页快照。仅描述观测到的变化。性能下降不等于全面中断，观测时间不等于实际起止时间。"
-                or "第三方监测结果，非服务商公告。仅描述观测到的变化。"
+            local origin = cand.official_probe and "官方状态页快照" or "第三方监测结果"
+            parts[#parts + 1] = origin .. "。仅描述当前观测，性能下降不能写成全面中断。不要从采样时间推算故障起止或持续时长。"
         elseif cand.is_curated_reset and cand.preverified_structured then
             parts[#parts + 1] = "结构化事件已确认。保持给定产品、类型与范围，仅翻译和概括。未说明适用范围时留空。"
         elseif cand.is_curated_reset then
@@ -224,49 +233,22 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
         local prod_label = common.PRODUCT_LABELS[prod] or tostring(prod or "AI 服务")
         local is_major = cand.is_major == true
         local raw = common.trim(cand.raw_text or cand.title or "")
-        local low = raw:lower()
 
         local title = common.trim(cand.title or "")
         local scope = cand.scope or ""
         local summary = raw
 
         if kind == "status_incident" or kind == "status_resolved" then
-            local stage_cn = "官方进展更新"
-            if kind == "status_resolved" then
-                stage_cn = "服务已恢复正常"
-            elseif low:find("monitoring", 1, true) then
-                stage_cn = "修复已部署，正在监控观察"
-            elseif low:find("identified", 1, true) then
-                stage_cn = "已定位故障原因，正在修复"
-            elseif low:find("investigating", 1, true) then
-                stage_cn = "正在紧急排查故障"
+            if cand.is_state_probe or ascii_ratio(title) > 0.35 then
+                title = prod_label .. "：" .. (cand.stage_label or M.kind_label(kind))
             end
-            scope = "受影响组件请以官方状态页为准"
-            if cand.is_state_probe then
-                scope = prod_label
-                title = (kind == "status_resolved")
-                    and (prod_label .. "：已恢复正常")
-                    or (prod_label .. "：检测到服务异常")
-                if cand.timeline_text and cand.timeline_text ~= "" then
-                    summary = cand.timeline_text:gsub("\n", " → ")
-                else
-                    summary = string.format("%s当前阶段：%s。", prod_label, stage_cn)
-                end
-            else
-                if cand.stage_label and cand.stage_label ~= "" then stage_cn = cand.stage_label end
-                if ascii_ratio(title) > 0.35 then
-                    title = prod_label .. "：" .. stage_cn
-                end
-                if ascii_ratio(summary) > 0.35 then
-                    summary = string.format("%s当前阶段：%s（LLM 翻译暂时不可用，请点击原链查看官方英文详情）。", prod_label, stage_cn)
-                end
-            end
+            if cand.is_state_probe or ascii_ratio(summary) > 0.35 then summary = "" end
         elseif not cand.localized then
             if ascii_ratio(title) > 0.35 then
                 title = prod_label .. " · " .. M.kind_label(kind)
             end
             if ascii_ratio(summary) > 0.35 then
-                summary = string.format("检测到 %s 官方发布%s公告（LLM 翻译暂时不可用，请点击原链核对英文全文）。", prod_label, M.kind_label(kind))
+                summary = ""
             end
         end
 
@@ -325,12 +307,12 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
         elseif ev.event_kind == "scheduled_reset" then icon = "⏳"
         end
 
-        local time_str = (ev.announced_ts and ev.announced_ts > 0)
-            and common.format_cst(ev.announced_ts)
-            or common.format_cst(os.time())
-
-        local tail = { ev.notice_date and ("🕒 公告日期：" .. ev.notice_date)
-            or ("🕒 " .. (ev.time_label or "时间") .. "：" .. time_str) }
+        local tail = {}
+        if ev.notice_date then
+            tail[1] = "🕒 公告日期：" .. ev.notice_date
+        elseif (ev.announced_ts or 0) > 0 then
+            tail[1] = "🕒 " .. (ev.time_label or "时间") .. "：" .. common.format_cst(ev.announced_ts)
+        end
         if ev.source_name and ev.source_name ~= "" then
             local name = common.clip(ev.source_name, 48)
             if ev.source_home then name = name .. " " .. ev.source_home end
@@ -350,7 +332,8 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
             local body_budget = math.max(40, max_total - overhead)
             local body = common.trim(ev.persona_comment or "")
             if body == "" then
-                body = common.trim(ev.objective_summary or ev.title or "")
+                body = common.trim(ev.objective_summary or "")
+                if body == "" then body = common.trim(ev.title or "") end
             end
             body = common.clip(body, body_budget)
             return header .. common.WATERMARK .. "\n" .. body .. "\n" .. tail_str

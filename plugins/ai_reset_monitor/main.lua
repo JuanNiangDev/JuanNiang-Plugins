@@ -335,7 +335,7 @@ local function attach_lookback_context(cand, lookback_sec, now_ts)
 end
 
 local function enqueue_or_verify_candidate(batch, cand, lookback_sec, now_ts)
-    -- 状态探针只依赖确定性边沿时间线，严禁回灌历史 status_resolved 摘要造成幻觉复查滚雪球
+    -- 状态快照只说明本次观测，不拼接历史摘要。
     if not cand.is_state_probe then
         attach_lookback_context(cand, lookback_sec, now_ts)
     end
@@ -589,7 +589,6 @@ local function prepare_state_probe_transition(cand, now_ts)
         cand.episode_id = ep
         cand.episode_started_at = started_at
         cand.event_key = ev_key
-        cand.timeline_text = string.format("[%s] 状态探针检测到服务异常切换", common.format_cst(started_at))
         return true
     end
 
@@ -637,13 +636,7 @@ local function prepare_state_probe_transition(cand, now_ts)
     cand.episode_id = ep
     cand.episode_started_at = started_at
     cand.event_key = ev_key
-    if started_at > 0 then
-        local dur_min = math.max(1, math.floor(math.max(0, now_ts - started_at) / 60))
-        cand.timeline_text = string.format("[%s] 监测到服务状态异常\n[%s] 监测确认服务已恢复正常（持续约 %d 分钟）",
-            common.format_cst(started_at), common.format_cst(now_ts), dur_min)
-    else
-        cand.timeline_text = string.format("[%s] 监测确认服务已恢复正常", common.format_cst(now_ts))
-    end
+    -- 轮询间隔并非实际故障时长，起始观测时间只用于关联去重。
     return true
 end
 

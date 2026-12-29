@@ -732,12 +732,14 @@ return function(jn, common)
                 or hero:match("最近 1 小时%s*(%d+)")
                 or hero:match("(%d+)%s*reported problems%s*last hour")
                 or clean:match("状态 Operational.-最近 1 小时%s*(%d+)")
-            ) or 0
+                or ""
+            )
             local h24 = tonumber(
                 hero:match("共收到%s*(%d+)%s*次用户报告")
                 or hero:match("(%d+)%s*已报告的问题%s*最近 24 小时")
                 or hero:match("最近 24 小时%s*(%d+)")
-            ) or 0
+                or ""
+            )
             local is_normal = (hero:find("当前运行正常", 1, true) ~= nil)
                 or (hero:find("运行一切顺利", 1, true) ~= nil)
                 or (hero:find("未检测到任何进行中的故障", 1, true) ~= nil)
@@ -750,7 +752,7 @@ return function(jn, common)
                 or hero:find("Major Outage", 1, true) ~= nil
             )
             local thresh = common.cfg_num("deepseek_entireweb_threshold", 50)
-            local probe_down = explicit_down or (h1 >= thresh)
+            local probe_down = explicit_down or (h1 ~= nil and h1 >= thresh)
             local probe_up = is_normal and (not probe_down)
             -- 未知页面结构/拦截页不触发状态切换，避免解析退化误报故障
             if not probe_down and not probe_up then
@@ -765,16 +767,15 @@ return function(jn, common)
                 preverified_structured = true,
                 product = "deepseek_status",
                 event_kind = probe_down and "status_incident" or "status_resolved",
-                is_major = probe_down and (h1 >= thresh * 2 or explicit_down),
+                is_major = probe_down and (explicit_down or h1 >= thresh * 2),
                 stage_label = probe_down and "监测异常" or "已恢复",
                 source_name = src.name,
                 source_url = src.url,
                 title = probe_down and "DeepSeek 服务状态异常（Entireweb 监测）" or "DeepSeek 服务已恢复正常（Entireweb 监测）",
-                raw_text = string.format(
-                    "页面状态=%s；最近1小时用户报告=%d（告警阈值=%d）；最近24小时报告=%d",
-                    probe_down and "异常/故障上升" or "运行正常",
-                    h1, thresh, h24
-                ),
+                raw_text = (probe_down and "监测到异常" or "运行正常")
+                    .. (h1 and ("；最近1小时用户报告=" .. h1) or "")
+                    .. (h24 and ("；最近24小时用户报告=" .. h24) or ""),
+                time_label = "观测",
                 announced_ts = os.time(),
                 skip_unless_state_changed = true,
             }
@@ -813,9 +814,6 @@ return function(jn, common)
                 return candidates
             end
             local unhealthy = explicit_down
-            local report_cnt = tonumber(hero:match("(%d+)%s+user%-submitted report") or 0) or 0
-            local checked_age = common.trim(hero:match("Last checked from Grok official status page%s*([^\n]+)") or "")
-            local checked_at = common.trim(hero:match("StatusGator last checked the status of Grok on%s*(.-)%s*and the service") or "")
             local state_tag = unhealthy and "outage" or "normal"
             candidates[#candidates + 1] = {
                 event_key = "grok_sg_probe:" .. state_tag,
@@ -831,14 +829,8 @@ return function(jn, common)
                 source_name = src.name,
                 source_url = src.url,
                 title = unhealthy and "Grok 服务状态异常（StatusGator 监测）" or "Grok 服务已恢复正常（StatusGator 监测）",
-                raw_text = string.format(
-                    "Grok 第三方状态监测=%s；检测描述=%s%s%s；过去24小时用户异常报告=%d",
-                    unhealthy and "异常/中断" or "运行正常",
-                    checked_at ~= "" and checked_at or "未知时间",
-                    checked_age ~= "" and ("（" .. checked_age .. "）") or "",
-                    hero ~= "" and ("；状态摘要=" .. common.clip(hero:gsub("\n+", " "), 200)) or "",
-                    report_cnt
-                ),
+                raw_text = "Grok 第三方监测：" .. common.clip(hero:gsub("\n+", " "), 360),
+                time_label = "观测",
                 announced_ts = os.time(),
                 skip_unless_state_changed = true,
             }
