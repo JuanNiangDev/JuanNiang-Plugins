@@ -1,7 +1,7 @@
 name: "ai_reset_monitor"
-version: "1.1.2"
+version: "2.1.1"
 author: "Redrock"
-description: "多平台 AI 额度重置与官方故障监控插件：直连官方 X 时间线 RSS、官方状态页与聚合核验源，支持 LLM 语义鉴真、客观/人格四档播报与分群订阅"
+description: "按需接入 RSS、Atom、X 时间线订阅、重置聚合接口及服务状态页，支持跨源去重、分群订阅和四种播报风格。信源默认留空，配置示例见插件 README。"
 entry: "main.lua"
 permissions:
   - onebot11

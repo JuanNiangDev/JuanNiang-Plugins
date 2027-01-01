@@ -9,9 +9,12 @@ return function(jn)
     M.RESET_PRODUCTS = {
         "codex", "antigravity", "claude", "grok", "grok_bot",
         "glm", "qoder", "kimi", "gemini_cli", "cursor",
+        "opencode", "commandcode", "ollama", "aliyun", "baidu", "qwen",
+        "deepseek_ai", "minimax", "byteplus",
     }
     M.STATUS_PRODUCTS = {
         "openai_status", "claude_status", "deepseek_status", "grok_status",
+        "opencode_status", "commandcode_status", "minimax_status",
     }
 
     M.PRODUCT_LABELS = {
@@ -25,10 +28,22 @@ return function(jn)
         kimi            = "Kimi / Kimi Code",
         gemini_cli      = "Gemini CLI (Google)",
         cursor          = "Cursor",
+        opencode        = "OpenCode",
+        commandcode     = "Command Code",
+        ollama          = "Ollama",
+        aliyun          = "阿里云百炼",
+        baidu           = "百度智能云千帆",
+        qwen            = "通义千问 (Qwen)",
+        deepseek_ai     = "DeepSeek",
+        minimax         = "MiniMax",
+        byteplus        = "BytePlus",
         openai_status   = "OpenAI 服务状态",
         claude_status   = "Claude 服务状态",
         deepseek_status = "DeepSeek 服务状态",
         grok_status     = "Grok 服务状态",
+        opencode_status = "OpenCode 服务状态",
+        commandcode_status = "Command Code 服务状态",
+        minimax_status  = "MiniMax 服务状态",
     }
 
     local PRODUCT_ALIAS = {
@@ -221,7 +236,7 @@ return function(jn)
 
     function M.norm_product(raw)
         local s = M.trim(raw):lower()
-        return PRODUCT_ALIAS[s]
+        return PRODUCT_ALIAS[s] or (M.PRODUCT_LABELS[s] and s)
     end
 
     function M.norm_style(raw, fallback)
@@ -369,72 +384,6 @@ return function(jn)
         end
 
         return nil
-    end
-
-    function M.url_encode(str)
-        if str == nil then return "" end
-        return (tostring(str):gsub("([^%w%-_%.~])", function(c)
-            return string.format("%%%02X", string.byte(c))
-        end))
-    end
-
-    -- 解析用户配置的 x_cookies（支持 Cookie 头字符串或 Cookie-Editor JSON 数组）
-    function M.parse_x_cookies(raw)
-        local s = M.trim(raw)
-        if s == "" then return nil end
-
-        local kv = {}
-        if s:sub(1, 1) == "[" or s:sub(1, 1) == "{" then
-            local ok, decoded = pcall(jn.json.decode, s)
-            if ok and type(decoded) == "table" then
-                if decoded[1] ~= nil then
-                    for _, item in ipairs(decoded) do
-                        if type(item) == "table" and item.name and item.value then
-                            kv[tostring(item.name)] = tostring(item.value)
-                        end
-                    end
-                else
-                    for k, v in pairs(decoded) do
-                        if v ~= nil then kv[tostring(k)] = tostring(v) end
-                    end
-                end
-            end
-        end
-
-        if next(kv) == nil then
-            -- 兼容前缀带 "Cookie:" 的粘贴格式
-            s = s:gsub("^[Cc]ookie:%s*", "")
-            for seg in (s .. ";"):gmatch("(.-);") do
-                local eq = seg:find("=", 1, true)
-                if eq then
-                    local k = M.trim(seg:sub(1, eq - 1))
-                    local v = M.trim(seg:sub(eq + 1))
-                    if k ~= "" and v ~= "" then
-                        kv[k] = v
-                    end
-                end
-            end
-        end
-
-        local auth_token = M.trim(kv.auth_token or "")
-        local ct0 = M.trim(kv.ct0 or "")
-        if auth_token == "" or ct0 == "" then
-            return nil
-        end
-
-        local parts = {
-            "auth_token=" .. auth_token,
-            "ct0=" .. ct0,
-        }
-        if kv.twid and kv.twid ~= "" then
-            parts[#parts + 1] = "twid=" .. M.trim(kv.twid)
-        end
-
-        return {
-            auth_token = auth_token,
-            ct0 = ct0,
-            cookie_header = table.concat(parts, "; "),
-        }
     end
 
     function M.format_cst(epoch_or_raw)

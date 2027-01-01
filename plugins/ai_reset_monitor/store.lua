@@ -213,6 +213,13 @@ return function(jn, common)
 
         persist_row(ev.event_key, ev.product, ev.event_kind, ev.title, ev.source_url, ev.announced_ts, payload_json, notified)
 
+        for _, key in ipairs(ev.echoes or {}) do
+            persist_row(key, "_meta", "seed", "", "", ev.announced_ts, "", false)
+        end
+        if ev.provider_key and ev.provider_key ~= ev.event_key then
+            persist_row(ev.provider_key, "_meta", "seed", "", "", ev.announced_ts, "", false)
+        end
+
         if (ev.event_kind == "status_incident" or ev.event_kind == "status_resolved")
             and ev.incident_notify_key and ev.incident_notify_key ~= "" then
             persist_row(ev.incident_notify_key, "_meta", "incident_notified", ev.title, ev.source_url, ev.announced_ts, "", notified)
@@ -393,12 +400,12 @@ return function(jn, common)
             SELECT event_key, product, event_kind, title, source_url, announced_ts, payload_json
             FROM ]] .. TABLE_SEEN .. [[
             WHERE product = ?
-              AND announced_ts >= ?
+              AND announced_ts BETWEEN ? AND ?
               AND event_kind NOT IN ('', 'unrelated', 'seed', 'active', 'cleared', 'incident_suppressed', 'incident_notified')
             ORDER BY announced_ts DESC, created_at DESC
             LIMIT ?
         ]]
-        local rows, err = jn.database.query(sql, { product, cutoff, cap })
+        local rows, err = jn.database.query(sql, { product, cutoff, now_ts or os.time(), cap })
         if err or type(rows) ~= "table" then return {} end
         local asc = {}
         for i = #rows, 1, -1 do
@@ -414,7 +421,7 @@ return function(jn, common)
         local sql = [[
             SELECT DISTINCT ON (product) product, event_kind, announced_ts
             FROM ]] .. TABLE_SEEN .. [[
-            WHERE product IN ('openai_status', 'claude_status', 'deepseek_status', 'grok_status')
+            WHERE RIGHT(product, 7) = '_status'
               AND announced_ts >= ?
               AND event_kind IN ('status_incident', 'status_resolved')
             ORDER BY product, announced_ts DESC, created_at DESC

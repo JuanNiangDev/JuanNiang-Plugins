@@ -1,89 +1,175 @@
 # ai_reset_monitor
 
-多平台 **AI 额度重置与官方服务状态监控**插件。直连官方 X（Twitter）时间线 RSS、官方状态页与高精度聚合核验源，借助 Bot 内置 LLM 做语义鉴真与去噪（过滤日常水帖与玩笑），支持 **4 档播报风格**与**分群订阅路由**。
+监控 AI 额度重置、重置卡、额度规则变化，以及服务故障和恢复。插件只提供解析与播报能力，**所有信源默认留空**。部署者在 Neo 插件管理页自行填写，下面的地址、账号都是可选示例。只需填写想用的那几行。
 
-> 纯后台面板（`config.yaml`）配置与控制，不注册额外聊天指令，不打扰群内日常对话。
+## 第一次配置
 
----
-
-## 覆盖产品与信源
-
-### 1. 额度重置监控
-
-| 订阅键 | 产品 | 一手官方 X 信源 / 核验源 |
-|---|---|---|
-| `codex` | Codex (OpenAI) | `@thsottiaux`、`@OpenAIDevs`、`whenreset.dev`、`whenaireset.com` |
-| `antigravity` | Antigravity (Google) | `@_mohansolo`、`agyresets.com/api/v1/status`、`whenaireset.com` |
-| `claude` | Claude / Claude Code | `@ClaudeDevs`、`@bcherny`、`@claudeai`、`@AnthropicAI`、`whenreset.dev`、`whenaireset.com` |
-| `grok` | Grok (xAI) | `@grok`、`@elonmusk`、`whenreset.dev`、`whenaireset.com` |
-| `grok_bot` | Grok Bot (xAI) | `@bot`（及提及 Grok Bot 的官方公告） |
-| `glm` | GLM Coding Plan (智谱 / Z.ai) | `whenaireset.com`（支持在 `extra_rss_feeds` 接入自建 RSSHub `@Zai_org`） |
-| `qoder` | Qoder | `@qoder_ai_ide`（及 `extra_rss_feeds`） |
-| `kimi` | Kimi / Kimi Code | `whenaireset.com`（支持在 `extra_rss_feeds` 接入自建 RSSHub `@Kimi_Moonshot`） |
-| `gemini_cli` | Gemini CLI (Google) | `whenaireset.com`（及 `extra_rss_feeds`） |
-| `cursor` | Cursor | `whenaireset.com`（及 `extra_rss_feeds`） |
-
-### 2. 官方故障状态监控（细粒度组件矩阵 + 阶段变动跟进 + 完整时间线）
-
-| 订阅键 | 服务 | 数据源与降级策略 |
-|---|---|---|
-| `openai_status` | OpenAI 服务状态 | 优先 `status.openai.com/api/v2/incidents.json` + `summary.json`（组件状态），失败自动回落 `feed.rss` |
-| `claude_status` | Claude 服务状态 | 优先 `status.claude.com/api/v2/incidents.json`（含 `impact` 与逐阶段组件状态变化），失败自动回落 `history.rss` |
-| `deepseek_status` | DeepSeek 服务状态 | 优先直探 `status.deepseek.com/history.rss` 与 `feed.rss`（带浏览器 UA）；不可达时自动降级采样 `entireweb.com/zh-cn/status/deepseek` |
-| `grok_status` | Grok 服务状态 | `statusgator.com/services/grok` 状态变更监测（状态切换时告警/恢复） |
-
----
-
-## 配置说明（Web 管理后台）
-
-### 分群订阅规则（`group_subscriptions`）
-
-每行填写一条规则，格式：
+1. 在 `group_subscriptions` 添加一行 `123456789|codex,claude,antigravity,grok|objective`，把群号换成自己的。
+2. 在 `reset_sources` 添加下面这一行，就能从一个接口获取四个平台的重置事件。只关心重置时，状态来源和 X 配置均可留空。
 
 ```text
-群号|订阅键|可选风格覆写
+whenreset_json|*|WhenReset|https://data.whenreset.dev/resets.json
 ```
 
-- **订阅键快捷别名**：
-  - `all`：全部重置产品 + 全部故障状态
-  - `reset_all`：全部 10 个 AI 额度重置产品
-  - `status_all`：全部 3 个故障状态监控（OpenAI / Claude / DeepSeek）
-  - 逗号分隔具体产品键：如 `codex,antigravity,claude,grok_bot,glm,deepseek_status`
-- **风格覆写（可选，留空跟随全局 `summary_style`）**：
-  - `objective`：纯客观结构化快报
-  - `persona`：纯 Bot 人格口吻播报（读取当前激活的 Bot `personality` 设定）
-  - `both`：上段客观快报 + 下段 Bot 人格吐槽提醒
-  - `major_persona`：仅全员直接重置 / 发放重置卡 / 重大故障追加人格播报，其余发纯客观
+3. 保存配置。默认首次成功拉取只建立基线，不推送历史消息。若要检查接入情况，先将 `test_group` 填为自己的 `private:QQ号`，保持 `manual_replay_hours=0`，打开 `manual_trigger`。收到诊断后关闭开关。
 
-配置示例：
+> **注意**　手动诊断会真实发送消息。`test_group` 留空时会发往第一个订阅群。回放小时数大于 0 时会逐条发送历史提醒。诊断和回放不会更新正常轮询的去重基线。
+
+## 选择重置来源
+
+`reset_sources` 每行填写 `解析器|产品键或*|显示名|完整地址`。`*` 表示按来源内容识别产品，最终仍按群订阅分发。显示名会出现在通知中。以下示例可单独使用，也可以按需组合。
+
+| 使用场景 | 推荐填写 |
+| --- | --- |
+| Codex、Claude、Antigravity、Grok | `whenreset_json\|*\|WhenReset\|https://data.whenreset.dev/resets.json` |
+| 只看 Antigravity 的最新重置和预告 | `agy_json\|antigravity\|AGY Resets\|https://agyresets.com/api/v1/status` |
+| 补充其他产品的重置动态 | `whenaireset_rss\|*\|WhenAIReset\|https://whenaireset.com/feed.xml` |
+
+便于复制的组合示例：
 
 ```text
-1007385018|all|both
-123456789|codex,claude,antigravity|major_persona
-987654321|reset_all,deepseek_status|objective
+whenreset_json|*|WhenReset|https://data.whenreset.dev/resets.json
+agy_json|antigravity|AGY Resets|https://agyresets.com/api/v1/status
+whenaireset_rss|*|WhenAIReset|https://whenaireset.com/feed.xml
 ```
 
-### 扩展自定义 RSS / RSSHub（`extra_rss_feeds`）
+- `whenreset_json` 按 `events` 中的事件 ID、类型、适用范围和生效时间读取。接口中的 `gemini` 对应 `antigravity`，与 `gemini_cli` 分开。忽略预测、静默、待确认和尚未生效的记录。每个实例对同一地址至少间隔 5 分钟请求，失败后间隔 10 分钟再试。多实例可在上游共用缓存。
+- `agy_json` 读取最近重置及预告。实际使用该来源时，消息会同时保留数据网站和原始公告链接。
+- `whenaireset_rss` 识别标题里的产品和事件类型。`whenreset_rss` 可用于单产品旧版订阅，请填写具体产品键及提供方公布的 RSS 地址。
+- `rss`、`atom` 支持自定义 RSS 2.0 / Atom。示例为 `rss|kimi|Kimi 公告|https://example.org/feed.xml`，使用时替换为真实地址。无固定产品的通用订阅可填 `*`，由关键词筛选后交给模型判断。
+- 同一条公告在多个来源出现时，优先用原帖 ID 关联。同一分钟的不同帖子各自判断。聚合接口中共用一条原帖的不同发放记录按各自的事件 ID 保留。
 
-参考 `juya_briefing` 插件做法，可随时新增自定义 RSS / Atom 源（含自建 RSSHub），支持两种写法：
+### 国内云平台公告
 
-- `glm|http://172.17.0.1:1200/twitter/user/Zai_org`（固定绑定到 `glm`）
-- `https://example.com/feed.xml`（由 LLM 自动判别归属产品）
+把需要的行填入 `reset_sources`。阿里云百炼的列表与详情位于不同站点，第五栏填写详情地址前缀。
 
-### 常用开关与代理
+```text
+baidu_notices|baidu|百度智能云公告|https://cloud.baidu.com/news/notice
+aliyun_notices|aliyun|阿里云百炼公告|https://help.aliyun.com/zh/model-studio/product-announcements|https://www.aliyun.com/notice
+```
 
-- `enable_fxtwitter_sources` / `enable_x_cookie_sources` / `x_cookies`：默认直连公开 FxTwitter RSS（无需登录）；若填入 X 登录态 `x_cookies`（含 `auth_token` 与 `ct0`），插件会额外直连 X 官方 GraphQL 时间线并作原帖回源兜底，跨源按推文 ID 自动去重。
-- **分级轮询与状态联动 X**：
-  - `status_poll_interval_minutes`：OpenAI / Claude / DeepSeek 官方状态页独立轮询间隔，默认 `"20"` 分钟；检出未恢复故障时自动按 `status_incident_poll_minutes`（默认 `"3"` 分钟）高频跟踪直至恢复。
-  - `status_only_start_and_resolved`：默认 `false`（每次阶段推进、严重度变化或组件状态变动均跟进推送，并附完整时间线与组件状态；已恢复故障的事后文案编辑仍自动去重）；设为 `true` 时只推送首次发生与最终 `Resolved` 恢复。
-  - `poll_interval_minutes`：X 与重置聚合源轮询间隔，默认 `"60"` 分钟（设 `"0"` 可关闭自动轮询仅靠 CronJob）。
-  - `status_trigger_x`：默认开启，官方状态页检出新故障或恢复变化时立即联动抓一次 X 与聚合源。
-- **统一事件溯源时间窗（`lookback_minutes`）**：默认 `"60"` 分钟，**状态页与 X/聚合源共用同一溯源窗口**——状态页推送会自动回源 `/incidents/...` 详情页按时间先后汇总最近 N 分钟内的全部阶段演变（避免只看到最终恢复结果），X/聚合源同步过滤与关联该窗口内的最新动态。
-- `cold_start_skip_history`：默认开启，首次上线或新增信源只建立已见基线，不刷屏推送历史旧消息。
-- `quiet_hours`：夜间静默时段（北京时间 `HH:MM-HH:MM`，如 `01:00-07:30`）；静默期命中的消息暂存 PostgreSQL，静默结束后自动合并补发。
-- `foreign_proxy` / `cn_proxy`：海外信源与国内/DeepSeek 状态源分离代理配置，海外走代理如 `socks5://172.27.0.1:20170`，国内源可留空直连。
-- `text_provider_id` / `fallback_provider_id` / `llm_min_interval`：支持指定主力或备选文本模型（例如主模型遇到 `503 no_healthy_account` 时自动切换备选模型并用完还原），默认每条串行间隔 `1.5` 秒调用避免并发打满号池。
-- **字数与零宽水印**：
-  - 常规重置提醒可见字数上限由 `max_msg_chars`（默认 `"450"`）控制；官方状态故障时间线支持 `status_max_msg_chars`（默认 `"0"` 表示放宽不硬截断）与 `allow_llm_auto_summary_len`（默认 `true`，由 LLM 自行判断合适摘要长度）。
-  - 所有推送标题首行末尾均附带与公众号/仓库插件同款的 `Generated by JuanNiang Neo` 零宽水印（不占用可见字数预算），供日报等插件自动识别。
-- `manual_trigger` + `manual_replay_hours` + `test_group`：打开 `manual_trigger` 后将在 30 秒内触发测试（`test_group` 支持填群号或 `private:QQ号` 发送私聊测试）；`manual_replay_hours=0` 发送各产品最新状态诊断汇总，填正数（如 `72`）则回放最近 N 小时命中事件并走 LLM 润色发送；验证完请关回。
+列表按公告链接去重。新条目命中千帆、文心、Coding Plan、Token Plan 或额度相关词时，再读取百度正文或阿里云静态摘要。列表仅标日期，回看窗口额外覆盖一天，避免漏掉当天晚些时候发布的公告。模型只在有明确额度或刷新规则变化时提醒，纯调价和促销会跳过。阿里云摘要可能不包含全部条款。
+
+## 订阅 X 时间线
+
+只配置 RSS 也可以使用。插件不会登录 X，也不会自行请求其他站点补全文本。需要及时识别回复中的简短确认时，请选择能提供回复和上下文的订阅服务。
+
+在 `x_rss_template` 填写**一条**可从 Neo 访问的地址模板，保留 `{handle}`。已有自建 RSSHub 时可用下例，容器名及端口请按部署情况修改。
+
+```text
+http://rsshub:1200/twitter/user/{handle}
+```
+
+也可按需选用公开时间线模板 `https://fxtwitter.com/{handle}/feed.xml`。两个模板都不会自动启用。若仅个别账号需要独立地址，可直接在 `reset_sources` 填一行 `x_rss|codex|@OpenAIDevs|http://rsshub:1200/twitter/user/OpenAIDevs`。
+
+在 `x_accounts` 按 `产品键|账号名` 添加关注对象。以下包含团队及个人账号，建议只选与订阅产品直接相关的账号。
+
+```text
+codex|OpenAIDevs
+codex|thsottiaux
+claude|ClaudeDevs
+claude|claudeai
+claude|bcherny
+claude|AnthropicAI
+antigravity|antigravity
+antigravity|_mohansolo
+grok|grok
+grok_bot|bot
+qoder|qoder_ai_ide
+glm|Zai_org
+kimi|Kimi_Moonshot
+opencode|opencode
+commandcode|CommandCodeAI
+ollama|ollama
+aliyun|alibaba_cloud
+baidu|Baidu_Inc
+qwen|alibaba_qwen
+deepseek_ai|deepseek_ai
+minimax|MiniMax__AI
+byteplus|BytePlusGlobal
+```
+
+有权限获取回复的 RSSHub 实例可试用 `http://rsshub:1200/twitter/user/{handle}/includeReplies=1&includeRts=0&includeReplyContext=1`。认证在 RSS 服务端设置，不要把登录态放进订阅地址。详见 [RSSHub X 路由](https://github.com/DIYgod/RSSHub/blob/master/lib/routes/twitter/user.ts)。
+
+## 选择服务状态来源
+
+`status_sources` 每行填写 `解析器|状态产品键|显示名|完整地址`。只监控故障时，重置来源和 X 配置均可留空，在分群订阅中选择 `status_all` 或具体状态产品键。
+
+```text
+statuspage_json|openai_status|OpenAI Status|https://status.openai.com/api/v2/incidents.json
+statuspage_json|claude_status|Claude Status|https://status.claude.com/api/v2/incidents.json
+status_rss|deepseek_status|DeepSeek Status|https://status.deepseek.com/history.rss
+status_rss|minimax_status|MiniMax Status|https://status.minimax.io/feed.rss
+opencode_html|opencode_status|OpenCode Status|https://status.opencode.ai/
+upptime_json|commandcode_status|Command Code Status|https://raw.githubusercontent.com/CommandCodeAI/commandcode-status/master/history/summary.json
+```
+
+- `opencode_html` 读取页面当前状态。`upptime_json` 适用于只监控一项服务的 Upptime 摘要。两者只在正常和异常之间切换时提醒，时间表示插件观察到变化的时刻。
+
+- `statuspage_json` 按事故读取阶段、影响和组件变化。若源提供组件 ID，可在行尾追加 `|同站组件摘要地址`，仅补充该事故关联的组件。没有关联组件时不请求摘要。
+- `status_rss` 读取故障订阅和同站 `/incidents/` 详情。也可选用 `https://status.openai.com/feed.rss` 或 `https://status.claude.com/history.rss`。同一服务建议只选一种接口，避免不同格式的事故标识导致重复通知。
+- 想在主源请求或解析失败时切换到备用源，可在同产品主源后添加带 `fallback:` 前缀的行。多个备用源依次尝试，每轮从主源开始。主源返回正常时不会请求备用地址。主备共用冷启动基线。
+
+```text
+statuspage_json|openai_status|OpenAI Status|https://status.openai.com/api/v2/incidents.json
+fallback:status_rss|openai_status|OpenAI RSS|https://status.openai.com/feed.rss
+status_rss|deepseek_status|DeepSeek Status|https://status.deepseek.com/history.rss
+fallback:status_rss|deepseek_status|DeepSeek RSS|https://status.deepseek.com/feed.rss
+fallback:deepseek_entireweb|deepseek_status|Entireweb|https://www.entireweb.com/zh-cn/status/deepseek
+```
+
+以下为第三方监测，可按需另选。未加前缀时每一行都是独立来源。未填写时不会自动访问它们。
+
+```text
+deepseek_entireweb|deepseek_status|Entireweb|https://www.entireweb.com/zh-cn/status/deepseek
+grok_statusgator|grok_status|StatusGator|https://statusgator.com/services/grok
+```
+
+第三方监测只在观测状态改变时提醒。观测起止时间可能与实际影响时间不同。`deepseek_entireweb_threshold` 设定每小时报错数阈值，默认 50。
+
+## 分群订阅与播报
+
+`group_subscriptions` 每行填写 `群号|订阅键|可选风格`。同一个群可用逗号组合多个键。没有订阅群时不自动抓取。
+
+```text
+123456789|all|both
+234567890|codex,claude,antigravity|major_persona
+345678901|reset_all,deepseek_status|objective
+456789012|status_all|persona
+```
+
+- `all` 订阅所有已配产品。`reset_all` 包含 `codex`、`antigravity`、`claude`、`grok`、`grok_bot`、`glm`、`qoder`、`kimi`、`gemini_cli`、`cursor`、`opencode`、`commandcode`、`ollama`、`aliyun`、`baidu`、`qwen`、`deepseek_ai`、`minimax`、`byteplus`。
+- `status_all` 包含 `openai_status`、`claude_status`、`deepseek_status`、`grok_status`、`opencode_status`、`commandcode_status`、`minimax_status`。旧键 `deepseek` 仍表示服务状态，订阅额度提醒请用 `deepseek_ai`。
+- `summary_style` 默认 `both`。可选客观快报 `objective`、人格播报 `persona`、合并到一条消息 `both`，或仅重大事件追加人格播报 `major_persona`。
+- `notify_event_kinds` 可选择已执行重置 `direct_reset`、重置卡 `banked_reset`、预告 `scheduled_reset`、规则变更 `rule_change`。
+- 重置消息保留原始公告、适用范围与生效条件。状态消息优先说明当前影响、遗留风险和处置建议，再列出关键变化。各条通知保留机器人零宽标记。
+
+## 运行设置
+
+| 配置项 | 作用 |
+| --- | --- |
+| `enabled` / `cold_start_skip_history` | 总开关与首次同步跳过历史记录。显示名修改和列表重排不改变基线。 |
+| `poll_interval_minutes` | 重置信源默认每 60 分钟轮询，0 关闭该定时轮询。 |
+| `status_poll_interval_minutes` / `status_incident_poll_minutes` | 状态默认 20 分钟，故障期间 3 分钟。前者填 0 跟随主轮询，后者填 0 关闭加速。 |
+| `status_trigger_x` / `status_only_start_and_resolved` | 状态变化时联动重置轮询，或仅通知事故初次发现与恢复。 |
+| `lookback_minutes` | 默认回看 60 分钟。重置短回复可参考此前 72 小时的同产品记录，故障仅使用自身时间线。 |
+| `quiet_hours` | 北京时间静默区间，如 `01:00-07:30`，结束后补发。 |
+| `foreign_proxy` / `cn_proxy` | 外部信源与 DeepSeek 状态页的代理，留空直连。 |
+| `direct_hosts` | 需要跳过代理的域名，每行一个，按完整主机名匹配，如 `status.openai.com`。 |
+| `text_provider_id` / `fallback_provider_id` | 主、备文本模型。未指定主模型时使用当前激活模型。非结构化公告需要模型判断。 |
+| `llm_min_interval` / `llm_timeout` / `llm_confidence_min` | 模型请求间隔、超时秒数和置信度门槛。 |
+| `max_msg_chars` / `status_max_msg_chars` / `allow_llm_auto_summary_len` | 重置与故障消息的字数预算及状态摘要长度控制。保留完整署名和链接，短预算下可能超出。 |
+
+## 从 1.x 升级
+
+1. 先记录原有群订阅、模型和轮询设置。升级后确认面板出现 `reset_sources`、`status_sources`、`x_accounts` 和 `x_rss_template`。手动覆盖安装时，请同步更新配置声明并迁移自己的值。
+2. 原有聚合站、状态页、FxTwitter 和 X Cookie 开关不再选择来源。按上文重新填写所需地址和账号。插件不再读取 `x_cookies`，可从旧配置移除。
+3. `extra_rss_feeds` 仍接受 `产品键|地址` 和单独地址。迁到新列表后删除对应旧行。已有数据库可保留，新信源首次同步默认建立基线，建议运行一次手动诊断。
+
+## 数据来源与致谢
+
+启用对应解析器并填写地址后，相关数据由所选服务提供。公开重置记录不能说明个人账户的剩余额度或下次刷新时间。
+
+- 使用 [WhenReset](https://whenreset.dev/) 时，AI 额度重置数据由 WhenReset 提供。参见 [API 文档与请求频率](https://whenreset.dev/api?lang=zh-cn)。
+- 使用 [AGY Resets](https://agyresets.com/) 时，Antigravity 重置记录由 AGY Resets 提供。播报保留来源站点及可用的 X 原帖。
+- 其他可选来源包括 [WhenAIReset](https://whenaireset.com/)、[FxTwitter](https://fxtwitter.com/)、[Entireweb](https://www.entireweb.com/) 和 [StatusGator](https://statusgator.com/)。各服务的覆盖范围及更新频率由提供方决定。
