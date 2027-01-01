@@ -83,10 +83,10 @@ M.json = json
 -- ====================================================================
 
 ---@class jn.OneBot11
----@field send_private_msg fun(user_id: number, message: string|table): boolean, string? 异步发送私聊消息，不阻塞
----@field send_group_msg fun(group_id: number, message: string|table): boolean, string? 异步发送群消息，不阻塞
----@field send_private_msg_sync fun(user_id: number, message: string|table): boolean, string? 同步发送私聊消息，等待结果
----@field send_group_msg_sync fun(group_id: number, message: string|table): boolean, string? 同步发送群消息，等待结果
+---@field send_private_msg fun(user_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 异步发送私聊；数字兼容旧 reply_to
+---@field send_group_msg fun(group_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 异步发送群消息；数字兼容旧 reply_to
+---@field send_private_msg_sync fun(user_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 同步发送私聊消息
+---@field send_group_msg_sync fun(group_id: number, message: string|table, options?: number|jn.SendOptions): boolean, string? 同步发送群消息
 ---@field delete_msg fun(message_id: number|string): boolean, string? 撤回消息（事件表的 message_id 为字符串）
 ---@field get_msg fun(message_id: number|string): table, string? 根据消息 ID 获取消息完整内容
 ---@field get_group_info fun(group_id: number): table, string?
@@ -107,6 +107,10 @@ M.json = json
 ---@field get_status fun(): table, string?
 ---@field get_version_info fun(): table, string?
 M.onebot11 = onebot11
+
+---@class jn.SendOptions
+---@field reply_to number|string? 引用回复消息 ID
+---@field memory "working"|"none"? 是否将发送成功的结果写入当前 ChatArea 工作记忆
 
 -- ====================================================================
 -- http HTTP 请求 (需要 http 权限)
@@ -147,6 +151,21 @@ M.database = database
 ---@field del fun(key: string): boolean, string?
 ---@field exists fun(key: string): number
 M.cache = cache
+
+-- ====================================================================
+-- memory 结构化对话记忆 (需要 memory 权限)
+-- ====================================================================
+---@class jn.MemoryProposal
+---@field kind "fact"|"episode"|"state"
+---@field content string 最多 500 字，不得包含密码、Token、验证码等敏感数据
+---@field dedupe_key string 插件内稳定幂等键
+---@field ttl_seconds number? episode/state 应提供；state 必须提供
+---@field subject_user_id number? 当前聊天内的主体 QQ
+---@field importance number? 0~1
+
+---@class jn.Memory
+---@field remember fun(proposal: jn.MemoryProposal): boolean, string? 提交当前 execution/ChatArea 的长期记忆候选
+M.memory = memory
 
 -- ====================================================================
 -- t2i 文生图 (需要 t2i 权限)

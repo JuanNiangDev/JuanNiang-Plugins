@@ -65,6 +65,7 @@ func runValidate(cmd *cobra.Command, args []string) error {
 			if m.Version != "" && !strings.Contains(m.Version, ".") {
 				warnings = append(warnings, fmt.Sprintf("version %q 建议使用 x.y.z 语义化版本", m.Version))
 			}
+			errors = append(errors, validateManifestMemory(m.Memory)...)
 		}
 	}
 
@@ -110,6 +111,17 @@ func runValidate(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Println(color.GreenString("✅ 校验通过: %s", name))
 	return nil
+}
+
+func validateManifestMemory(memory PluginMemoryConfig) []string {
+	errors := make([]string, 0, 2)
+	if memory.Output != "" && memory.Output != "working" && memory.Output != "none" {
+		errors = append(errors, "pluggin.yaml: memory.output 仅支持 working/none")
+	}
+	if memory.LongTerm != "" && memory.LongTerm != "explicit" && memory.LongTerm != "extract" {
+		errors = append(errors, "pluggin.yaml: memory.long_term 仅支持 explicit/extract")
+	}
+	return errors
 }
 
 // pluginConfigYAML 是 config.yaml 的最小校验结构（与主项目 schema 一致）。

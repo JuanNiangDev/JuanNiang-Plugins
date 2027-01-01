@@ -5,6 +5,10 @@ description: "{{.Description}}"
 entry: "main.lua"
 permissions:
   - onebot11
+  # - memory # 允许通过 jn.memory.remember 提交当前聊天的长期记忆候选
   # - file   # 插件目录内文本文件读写（可选，见 SDK jn.file）
+memory:
+  output: working       # working | none
+  long_term: explicit  # explicit | extract
 system: false
 enabled: true
