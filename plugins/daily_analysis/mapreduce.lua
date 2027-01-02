@@ -130,7 +130,7 @@ return function(jn, common, prompts)
 
     -- 核心区互不重叠。只从落点所在的片取稿，避免相邻片把同一段上下文再写一次。
     local function collect_drafts(parts, caps)
-        local drafts, seen = {}, {}
+        local drafts, seen, categories = {}, {}, {}
         for key, field in pairs(per_part) do
             if caps[key] == -1 then drafts[field] = {} end
         end
@@ -143,17 +143,32 @@ return function(jn, common, prompts)
                     local key = field == "user_titles" and row.user or anchor
                     if field == "topics" then
                         key = (row.summary or "") ~= "" and ((row.topic or "") .. "\n" .. row.summary) or nil
-                        row = {title = row.topic, summary = row.summary, participants = row.participants}
                     end
                     if key and (not anchor or (anchor >= p.first and anchor <= p.last)) then
                         local id = field .. ":" .. key
                         if not seen[id] then
                             seen[id] = true
-                            items[#items + 1] = row
+                            if field == "topics" then
+                                -- 仅用于全局汇总不可用时，仍按分片给出的大类合并。
+                                local title = tostring(row.category or ""):match("^%s*(.-)%s*$")
+                                if title == "" then title = row.topic or "核心话题" end
+                                local group = categories[title]
+                                if not group then
+                                    group = {title = title, lines = {}}
+                                    categories[title] = group
+                                    items[#items + 1] = group
+                                end
+                                group.lines[#group.lines + 1] = row.summary
+                            else
+                                items[#items + 1] = row
+                            end
                         end
                     end
                 end
             end
+        end
+        for _, group in ipairs(drafts.topics or {}) do
+            group.summary, group.lines = table.concat(group.lines, "\n"), nil
         end
         return drafts, next(seen) ~= nil
     end
@@ -169,9 +184,9 @@ return function(jn, common, prompts)
         local lines, sizes, total = format_lines(messages)
         local full, needs_reduce, reduce_caps = false, false, {}
         for _, key in ipairs({"topics", "quotes", "scenes", "titles", "critique"}) do
-            if per_part[key] and caps[key] == -1 then
-                full = true
-            elseif (caps[key] or 0) ~= 0 then
+            local unlimited = per_part[key] and caps[key] == -1
+            if unlimited then full = true end
+            if (caps[key] or 0) ~= 0 and (key == "topics" or not unlimited) then
                 reduce_caps[key], needs_reduce = caps[key], true
             end
         end
@@ -212,7 +227,11 @@ return function(jn, common, prompts)
         local function write_report(prompt, direct, retried)
             request(persona, prompt, direct and "单次分析" or "Reduce", function(obj, err, moderated)
                 if obj then
-                    for field, items in pairs(drafts or {}) do obj[field] = items end
+                    for field, items in pairs(drafts or {}) do
+                        if field ~= "topics" or type(obj.topics) ~= "table" or #obj.topics == 0 then
+                            obj[field] = items
+                        end
+                    end
                     return finish(obj)
                 end
                 if direct and moderated then
@@ -249,7 +268,7 @@ return function(jn, common, prompts)
                 if #completed == 0 then return finish(nil, "全部分片分析失败") end
                 drafts, has_drafts = collect_drafts(completed, caps)
                 if not needs_reduce then return finish(drafts) end
-                write_report(prompts.build_reduce_prompt(events, messages, stats, reduce_caps), false, false)
+                write_report(prompts.build_reduce_prompt(events, messages, stats, reduce_caps, persona), false, false)
             end
 
             -- 每轮完成后才能切换全局 Provider。子片和重试仍共用两路并发。

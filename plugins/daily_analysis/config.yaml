@@ -256,13 +256,13 @@ configs:
 
   - key: nested_forward
     type: bool
-    label: "多张日报卡片合为一条"
-    description: "仅 forward 模式生效。将多张卡片嵌入一条合并转发，需 Neo 和协议端支持。单卡保持原样"
+    label: "仅折叠长板块"
+    description: "仅 forward 模式生效。概况、主力军和统计始终在外层。其他板块有 4 条以上，或至少 2 条且预估达到 1200 字节时折叠。内外层合计超过预算会续发。"
     default: false
   - key: forward_card_nodes
     type: string
     label: "合并转发每卡目标节点数"
-    description: "整份日报超过节点或字节预算时按板块分卡，默认 50 个节点"
+    description: "默认 50 个节点，开启折叠后将内外层一起计数，超出预算时按板块续发"
     default: "50"
 
   - key: forward_card_bytes

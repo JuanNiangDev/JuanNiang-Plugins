@@ -1,4 +1,4 @@
--- 不限量板块随分片出稿，其余板块由全局汇总生成。
+-- 分片提取证据，跨片合并全天话题。名场面、金句和头衔可逐片出稿。
 return function(jn, common)
     local M = {}
 
@@ -30,8 +30,8 @@ return function(jn, common)
         local fields, rules = {}, {}
         local event = '{"ids":[12,15,16],"topic":"具体议题或原词","setup":"起因和人物","turn":"关键回应或结论"'
         if caps.topics == -1 then
-            event = '{"ids":[12,15,16],"topic":"具体标题","summary":"起因、关键回应和结果","participants":"昵称"'
-            rules[#rules + 1] = "逐个写出所有独立话题。短问答、小插曲、少数人的分支也要保留，不按热度筛选。用原词或结局作标题，摘要说明谁说了什么、转折和分歧，留住有依据的梗。仅作线索、未成讨论的事件将 summary 留空。"
+            event = '{"ids":[12,15,16],"category":"所属大类","topic":"具体进展","summary":"起因、关键回应和结果","participants":"昵称"'
+            rules[#rules + 1] = "以讨论对象和共同问题归大类，同一主线的追问、插曲、报错和后续只记一个事件，保留关键结论、分歧和梗。category 使用可跨片复用的简短名称。未形成讨论的线索将 summary 留空。"
         end
         fields[1] = '"events":[' .. event .. ',"reference":"有依据的出处与双关","evidence":"支持这个理解的原词","callback":"可能跨片呼应的线索"}]'
         if caps.scenes == -1 then
@@ -69,8 +69,10 @@ return function(jn, common)
     function M.build_analysis_prompt(stream, stats, caps, reduced)
         local source = reduced and "分片事件与对应原话。合并同一事件，沿原词寻找跨片伏笔，遇到歧义以原话为准。"
             or "按时间排序的原始聊天。先区分同时进行的对话，再找出关键回应和伏笔。"
+        local topic_quota = caps.topics == -1 and "覆盖全部有实质内容的讨论，按大类合并，不限大类总数" or quota(caps.topics)
         return string.format([[写一份群友认得出现场的日报。输入为%s
-话题（%s）：抓住具体变化，优先用现场原话、争论焦点或结局作短标题。避免连续使用“甲与乙”和拼接无关事件。
+话题（%s）：通读全天后按共同对象、问题或目标归类。每个大类只写一项，通常 3–8 类，少则更少，确有独立主线可更多。不要按时间、分片、发言人或每个问答分别起标题。
+同一产品的更新、价格、使用体验、排障和后续验证归到一处。跨时段的争论写清最初判断、转折和最终结果。分支用短句并入摘要，保留有价值的细节、不同意见和有出处的梗。只在同类中合并，避免“其他杂谈”式堆砌。标题点出讨论对象和具体焦点，参与者去重。
 技术问题写结论与分歧。小插曲一两句即可，复杂事件才展开。没人讨论的链接略去。不要每段都用“某人表示”开头、用集体反应收尾。
 多人名场面（%s）：选两人以上共同完成的接龙、神回复、误读、反转或跨时段回扣。按原顺序选 2–6 条发言，保留短回应与重复的节奏，跳过无关插话。
 单人金句（%s）：选独立成立的一句，或同一人被打断的几句。优先本群原创。和名场面不要重复。
@@ -81,11 +83,11 @@ return function(jn, common)
 展示文案使用群昵称，不显示内部编号，不编造反应。只返回以下结构，编号示意必须替换。
 {"topics":[{"title":"","summary":"","participants":""}],"scenes":[{"msg_ids":[3,5],"reason":""}],"golden_quotes":[{"msg_ids":[8],"reason":""}],"user_titles":[{"user":"","title":"","description":""}],"critique":{"dimensions":[{"name":"","percentage":30,"comment":""}],"overall_summary":""}}
 统计发言 %d 条。以下为分析材料：
-%s]], source, quota(caps.topics), quota(caps.scenes), quota(caps.quotes),
+%s]], source, topic_quota, quota(caps.scenes), quota(caps.quotes),
             quota(caps.titles), quota(caps.critique), stats.total_count, common.strip_wm(stream))
     end
 
-    function M.build_reduce_prompt(events, messages, stats, caps)
+    function M.build_reduce_prompt(events, messages, stats, caps, persona)
         local selected, lines = {}, {}
         for _, event in ipairs(events) do
             for _, id in ipairs(event.ids or {}) do
@@ -107,9 +109,36 @@ return function(jn, common)
             local u = stats.top_users[i]
             top[i] = u.name .. " " .. u.count .. "条"
         end
-        local digest = table.concat(top, "、") .. "\n事件：" .. jn.json.encode(events)
-            .. "\n原话：\n" .. table.concat(lines, "\n")
-        return M.build_analysis_prompt(digest, stats, caps, true)
+        local header = table.concat(top, "、") .. "\n事件："
+        -- 汇总输入预算为 128 KiB。先给全天所有事件留位置，再均匀抽取原话。
+        local budget = 126 * 1024 - #(persona or "") - #M.build_analysis_prompt(header, stats, caps, true)
+        local evidence = jn.json.encode(events)
+        if #evidence > budget * 0.8 then
+            local compact = {}
+            local width = math.max(1, math.floor(budget * 0.8 / math.max(1, #events)))
+            for i, e in ipairs(events) do
+                local line = table.concat({table.concat(e.ids or {}, ","), e.category or "", e.topic or "",
+                    e.summary or e.setup or "", e.turn or "", e.participants or "", e.reference or "", e.callback or ""}, " ")
+                compact[i] = #line <= width and line or common.clip(line, math.floor((width - 4) / 3))
+            end
+            evidence = table.concat(compact, "\n")
+        end
+        local room = budget - #evidence - 16
+        local refs = table.concat(lines, "\n")
+        if #refs > room then
+            local stride = math.max(1, math.ceil(#refs / math.max(1, room)))
+            local selected_lines = {}
+            for i = 1, #lines, stride do
+                if #lines[i] + 1 <= room then
+                    selected_lines[#selected_lines + 1] = lines[i]
+                    room = room - #lines[i] - 1
+                end
+            end
+            refs = table.concat(selected_lines, "\n")
+        end
+        jn.log.info(string.format("[daily_analysis] 全局汇总：%d 个事件，证据 %d 字节，引用 %d 字节",
+            #events, #evidence, #refs))
+        return M.build_analysis_prompt(header .. evidence .. "\n原话：\n" .. refs, stats, caps, true)
     end
 
     return M
