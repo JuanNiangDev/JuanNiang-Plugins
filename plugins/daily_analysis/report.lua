@@ -727,21 +727,6 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return nodes
     end
 
-    local function nested_nodes(cards, uin, name)
-        local outer = {}
-        for i, card in ipairs(cards) do
-            local inner = {}
-            for j, node in ipairs(build_forward_nodes(card.secs, uin, name)) do
-                if type(node.content) == "string" then
-                    node.content = {{type = "text", data = {text = node.content}}}
-                end
-                inner[j] = {type = "node", data = node}
-            end
-            outer[i] = {user_id = uin, nickname = name, content = inner}
-        end
-        return outer
-    end
-
     local function nodes_have_images(nodes)
         for _, n in ipairs(nodes or {}) do
             if type(n.content) == "table" then
@@ -753,10 +738,16 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return false
     end
 
+    local function item_bytes(item)
+        local size = #item_text(item) + 64
+        for _, url in ipairs(item_images(item) or {}) do size = size + #url + 48 end
+        return size
+    end
+
     local function estimate_sec_bytes(sec)
         local bytes = #(sec.title or "") + 64
         for _, it in ipairs(sec.items or {}) do
-            bytes = bytes + #item_text(it) + 64
+            bytes = bytes + item_bytes(it)
         end
         return bytes
     end
@@ -791,7 +782,7 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         local cur_nodes = 1
         local chosen = start_idx
         for i = start_idx, total do
-            local ib = #item_text(items[i]) + 64
+            local ib = item_bytes(items[i])
             local next_b = cur_bytes + ib
             local next_n = cur_nodes + 1
             if i > start_idx and (next_b > budget or next_n > node_lim) then
@@ -841,6 +832,101 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         return tasks
     end
 
+    local inline_sections = {overview = true, top = true, stats = true}
+
+    -- 每个内卡只含一个板块。文字也显式使用消息段，避免内层再被当作 CQ 字符串解析。
+    local function section_nodes(part, nested, uin, name)
+        local nodes = build_forward_nodes({part}, uin, name)
+        if not nested then return nodes, #nodes end
+        local inner = {}
+        for i, node in ipairs(nodes) do
+            if type(node.content) == "string" then
+                node.content = {{type = "text", data = {text = node.content}}}
+            end
+            inner[i] = {type = "node", data = node}
+        end
+        return {{user_id = uin, nickname = name, content = inner}}, #inner + 1
+    end
+
+    -- 内卡和外卡共享总预算。不能把已经分开的整份日报再无上限地装回一张。
+    local function mixed_tasks(sections, uin, name)
+        local limit = math.max(2, common.da_num("forward_card_nodes", 50))
+        local bytes = math.max(1024, common.da_num("forward_card_bytes", 32000))
+        local tasks, card, used, count = {}, nil, 0, 0
+        for _, sec in ipairs(sections) do
+            local fold = not inline_sections[sec.key] and #sec.items > 1
+                and (#sec.items >= 4 or estimate_sec_bytes(sec) >= 1200)
+            local first = 1
+            while first <= #sec.items do
+                local last = pick_slice_end(sec, first, fold and math.min(bytes, 12000) or bytes,
+                    fold and math.min(limit - 1, 20) or limit)
+                local part, nested, nodes, n, size
+                repeat
+                    part = slice_section(sec, first, last)
+                    nested = fold and last > first
+                    nodes, n = section_nodes(part, nested, uin, name)
+                    size = #jn.json.encode(nodes) + 24 * #nodes
+                    if first == last or (size <= bytes and n <= limit) then break end
+                    last = last - 1
+                until false
+                if not card or used + size > bytes or count + n > limit then
+                    card = {secs = {}, nodes = {}, children = {}}
+                    tasks[#tasks + 1] = card
+                    used, count = 0, 0
+                end
+                if nested then
+                    card.children[#card.children + 1] = {index = #card.nodes + 1, part = part, count = n - 1}
+                end
+                card.secs[#card.secs + 1] = part
+                for _, node in ipairs(nodes) do card.nodes[#card.nodes + 1] = node end
+                used, count, first = used + size, count + n, last + 1
+            end
+        end
+        return tasks
+    end
+
+    local function forward_id(content)
+        if type(content) == "string" then return content:match("%[CQ:forward,id=([^,%]]+)") end
+        if type(content) ~= "table" then return end
+        for _, seg in ipairs(content) do
+            if seg.type == "forward" and seg.data then return seg.data.id end
+        end
+    end
+
+    -- 发送回执只确认外层。仅补发能确定缺失的板块，查不到外层或回读超时不重发。
+    local function check_children(task, id)
+        local ob = jn.onebot11
+        if not task.children or #task.children == 0 or not ob.get_msg or not ob.get_forward_msg_sync then return {} end
+        local msg = ob.get_msg(id)
+        local fid = msg and (forward_id(msg.message) or forward_id(msg.raw_message))
+        local outer = fid and ob.get_forward_msg_sync(fid)
+        if type(outer) ~= "table" or #outer ~= #task.nodes then
+            jn.log.warn("[daily_analysis] 无法核对外层转发，保留原发送回执")
+            return {}
+        end
+        local missing, seen = {}, {}
+        for _, child in ipairs(task.children) do
+            local content = outer[child.index].content
+            local ref = forward_id(content)
+            if ref and ref ~= "" and not seen[ref] and ref ~= fid then
+                local rows, err = ob.get_forward_msg_sync(tostring(ref))
+                local missing_resource = err and tostring(err):find("get_forward_msg failed:", 1, true)
+                    and (tostring(err):find("不存在", 1, true) or tostring(err):find("已过期", 1, true)
+                        or tostring(err):lower():find("not found", 1, true))
+                if missing_resource or (not err and type(rows) == "table" and #rows < child.count) then
+                    missing[#missing + 1] = {secs = {child.part}}
+                elseif err or not rows then
+                    jn.log.warn("[daily_analysis] 内卡回读未确认：" .. child.part.key)
+                end
+                seen[ref] = true
+            elseif ref or not content or content == "" or (type(content) == "table" and
+                (#content == 0 or content[1].type == "forward")) then
+                missing[#missing + 1] = {secs = {child.part}}
+            end
+        end
+        return missing
+    end
+
     local function text_tasks(sections, mode)
         local tasks = {}
         for _, s in ipairs(sections) do
@@ -869,8 +955,8 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
         local e = tostring(err):lower()
         if e:find("no message receipt", 1, true) or e:find("not confirmed", 1, true)
             or e:find("timeout", 1, true) or e:find("deadline exceeded", 1, true)
-            or e:find("no active connection", 1, true) then return nil end
-        if task.cards then return task.cards end
+            or e:find("no active connection", 1, true) or e:find("connection closed", 1, true) then return nil end
+        if task.children and #task.children > 0 then return {{secs = task.secs}} end
         if e ~= "no_forward_api" then
             if nodes_have_images(nodes) then return {{secs = task.secs, plain = true}} end
             if #task.secs > 1 then
@@ -913,9 +999,8 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             end
             local task = table.remove(job.tasks, 1)
             local ok, err, nodes
-            if task.secs or task.cards then
-                nodes = task.cards and nested_nodes(task.cards, job.uin, job.name)
-                    or build_forward_nodes(task.secs, job.uin, job.name)
+            if task.secs then
+                nodes = task.nodes or build_forward_nodes(task.secs, job.uin, job.name)
                 if task.plain then nodes = nodes_text_only(nodes, job.uin, job.name) end
                 ok, err = send_onebot_forward_sync(job.kind, job.id, nodes)
             else
@@ -927,9 +1012,14 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             if ok and not err then
                 job.sent = job.sent + 1
                 job.nodes = job.nodes + (nodes and #nodes or 1)
+                local missing = check_children(task, ok)
+                for i = #missing, 1, -1 do
+                    jn.log.warn("[daily_analysis] 内卡不完整，单层补发：" .. missing[i].secs[1].key)
+                    table.insert(job.tasks, 1, missing[i])
+                end
             else
                 local parts = nodes and subdivide(task, nodes, err)
-                local label = task.cards and "嵌套转发" or task.secs and task.secs[1].key or "text"
+                local label = task.children and #task.children > 0 and "嵌套转发" or task.secs and task.secs[1].key or "text"
                 jn.log.warn(string.format("[%s] %s 发送失败，%s：%s", common.PLUGIN_NAME, label,
                     parts and "仅拆分当前卡片" or "未确认", tostring(err)))
                 if parts then
@@ -955,11 +1045,12 @@ return function(jn, common, sources, enrich, juya, get_bot_uin)
             end
             uin = get_bot_uin()
             if uin <= 0 then uin = 1772023368 end
-            tasks = forward_tasks(sections, uin, name)
-            if #tasks > 1 and common.da_bool("nested_forward", false) then
-                if jn.onebot11.supports_nested_forward then
-                    tasks = {{cards = tasks}}
-                else
+            local nested = common.da_bool("nested_forward", false)
+            if nested and jn.onebot11.supports_nested_forward then
+                tasks = mixed_tasks(sections, uin, name)
+            else
+                tasks = forward_tasks(sections, uin, name)
+                if nested and #tasks > 1 then
                     jn.log.warn("[daily_analysis] 当前 Neo 不支持嵌套转发，按原分卡发送")
                 end
             end
