@@ -1,75 +1,60 @@
--- ============================================================================
--- juya_briefing: 橘鸦 AI 早报自动推送
--- ----------------------------------------------------------------------------
--- 每日 send_time（默认 11:30）抓取 daily.juya.uk 当期页面：
---   · 当天页面没出刊 → 跳过，不补发（配置项 forward_time 语义用户已确认）
---   · 同一期只发一次（jn.cache 记 issue 日期）
---   · 消息结构：每个分类一个标题节点 + 每条新闻一个节点
---     （节点内容 = 标题 + 摘要 + 全部来源链接），整期做成一条合并转发
--- 数据解析见 juya.lua（由 load_juya 注入 jn）
--- ============================================================================
-
 local jn = require("jn")
--- 引擎没有给插件目录挂 package.path，共享模块用 jn.file.read + loadstring 载入
-local function load_juya()
-    local src, err = jn.file.read("juya.lua")
-    if not src then return nil, "juya.lua 读取失败: " .. tostring(err) end
-    local chunk, lerr = loadstring(src, "juya.lua")
-    if not chunk then return nil, "juya.lua 语法错误: " .. tostring(lerr) end
-    local ok, factory = pcall(chunk)
-    if not ok or type(factory) ~= "function" then return nil, "juya.lua 初始化失败" end
-    local ok2, mod = pcall(factory, jn)
-    if not ok2 or type(mod) ~= "table" then return nil, "juya.lua 执行失败: " .. tostring(mod) end
-    return mod
+
+local function module(name, ...)
+    local src = assert(jn.file.read(name .. ".lua"))
+    local factory = assert(loadstring(src, name .. ".lua"))()
+    return factory(...)
 end
-local juya, juya_err = load_juya()
-if not juya then jn.log.error("juya 模块加载失败: " .. tostring(juya_err)) end
 
-local PLUGIN_NAME = "juya_briefing"
-
-local state = {
-    bot_uin = 0,
-    last_check_date = "",
-    last_sent_date = "",
-    running = false,
-    manual_done = false,
-    timer_id = 0,
-}
-
--- ============================================================================
--- 1. 配置与基础工具
--- ============================================================================
-local function cfg_string(key, default)
+local function cfg(key, default)
     local v = jn.config.get(key)
     if v == nil or v == "" then return default end
+    if type(default) == "number" then return tonumber(v) or default end
+    if type(default) == "boolean" then return v ~= false and v ~= "false" and v ~= "0" and v ~= 0 end
     return tostring(v)
 end
 
-local function cfg_num(key, default)
-    local v = tonumber(jn.config.get(key))
-    if not v then return default end
-    return v
+local function exec(sql, args)
+    local n, err = jn.database.exec(sql, args)
+    if err then error(err) end
+    return n
 end
 
-local function cfg_bool(key, default)
-    local v = jn.config.get(key)
-    if v == nil then return default end
-    return v ~= false and v ~= "false" and v ~= "0"
+local function query(sql, args)
+    local rows, err = jn.database.query(sql, args)
+    if err then error(err) end
+    return rows or {}
 end
 
-local function get_bot_uin()
-    if state.bot_uin > 0 then return state.bot_uin end
-    if jn.onebot11 and jn.onebot11.get_login_info then
-        local info = jn.onebot11.get_login_info()
-        if info and info.user_id then
-            state.bot_uin = tonumber(info.user_id) or 0
-        end
-    end
-    return state.bot_uin
+local juya = module("juya")
+local render = module("render", jn, cfg)
+local delivery = module("delivery", jn, cfg, render, exec, query)
+local inbox = "pluggin_juya_briefing_inbox"
+local ready, scheduled, fetching, next_sync = false, false, nil, 0
+
+local cleanup_date, trigger_state
+local function init()
+    if ready then return end
+    exec("CREATE TABLE IF NOT EXISTS " .. inbox .. [[ (
+        slot TEXT PRIMARY KEY, issue_date TEXT NOT NULL, action TEXT NOT NULL, body TEXT NOT NULL,
+        revision INTEGER NOT NULL, retry_at BIGINT NOT NULL, attempts INTEGER NOT NULL
+    )]])
+    delivery.init()
+    ready = true
 end
 
+local function clock()
+    local ts = os.time() + 8 * 3600
+    return os.date("!%Y-%m-%d", ts), math.floor(ts % 86400 / 60)
+end
 
--- 配置里的 feeds：RSS（.xml / rss / atom）与期号模板（含 {date}）分开
+local function window()
+    local h, m = cfg("send_time", "11:30"):match("^(%d%d?):(%d%d)$")
+    if not h or tonumber(h) > 23 or tonumber(m) > 59 then error("send_time 格式错误") end
+    local start = tonumber(h) * 60 + tonumber(m)
+    return start, math.min(1440, start + 1 + math.max(0, math.floor(cfg("catchup_hours", 3) * 60)))
+end
+
 local function resolve_feeds()
     local rss, issue = "", ""
     local list = jn.config.get("feeds")
@@ -77,390 +62,248 @@ local function resolve_feeds()
         for _, v in ipairs(list) do
             local u = tostring(v or "")
             if u ~= "" then
-                if u:find("{date}", 1, true) or u:find("/issues/", 1, true) then
+                if u:find("{date}", 1, true) then
                     if issue == "" then issue = u end
-                else
+                elseif not u:find("/issues/", 1, true) then
                     if rss == "" then rss = u end
                 end
             end
         end
     end
-    if rss == "" and issue == "" then
-        rss = "https://daily.juya.uk/rss.xml"
-        issue = "https://daily.juya.uk/issues/{date}/"
-    end
-    return { rss = rss, issue = issue }
+    if rss == "" and issue == "" then rss = "https://daily.juya.uk/rss.xml" end
+    if issue == "" then issue = (rss:match("^https?://[^/]+") or "") .. "/issues/{date}/" end
+    return rss, issue
 end
 
--- ============================================================================
--- 2. 抓取 + 组节点 + 发送
--- ============================================================================
-local function build_nodes(cats, max_items, links_max, nickname, issue_date, bili)
-    local bot_uin = get_bot_uin()
-    if bot_uin <= 0 then bot_uin = 1772023368 end
-    local nodes, count = {}, 0
-
-    local function add(content)
-        nodes[#nodes + 1] = { user_id = bot_uin, nickname = nickname, content = content }
-    end
-
-    -- 1) 报头：期号 + 哔哩哔哩收看链接
-    local header = "AI 早报 " .. (issue_date ~= "" and issue_date or os.date("%Y-%m-%d"))
-    if bili and bili ~= "" then
-        header = header .. "\n🎬 哔哩哔哩：" .. bili
-    end
-    add(header)
-
-    -- 2) 概览：一个分类一条，行格式「标题 ↗ #序号」
-    add("📋 概览")
-    local idx = 0
-    for _, c in ipairs(cats) do
-        local lines = { "【" .. c.name .. "】" }
-        for _, it in ipairs(c.items) do
-            if idx >= max_items then break end
-            idx = idx + 1
-            lines[#lines + 1] = string.format("#%d %s", idx, it.title)
-        end
-        if #lines > 1 then add(table.concat(lines, "\n")) end
-    end
-
-    -- 3) 详情：每条一条（标题 + 摘要 + 全部来源链接）
-    idx = 0
-    for _, c in ipairs(cats) do
-        for _, it in ipairs(c.items) do
-            if count >= max_items then break end
-            count = count + 1
-            idx = idx + 1
-            local parts = { string.format("#%d 【%s】%s", idx, c.name, it.title) }
-            local summary = tostring(it.summary or "")
-            if summary ~= "" then parts[#parts + 1] = summary end
-            local detail = tostring(it.detail or "")
-            if detail ~= "" and detail ~= summary then parts[#parts + 1] = detail end
-            local links = juya.links_text(it.links, links_max)
-            if links ~= "" then parts[#parts + 1] = links end
-            local text = table.concat(parts, "\n")
-            if it.images and #it.images > 0 then
-                -- 配图全部发出，放在链接之后
-                local segs = { { type = "text", data = { text = text } } }
-                for _, img in ipairs(it.images) do
-                    segs[#segs + 1] = { type = "image", data = { file = img } }
-                end
-                nodes[#nodes + 1] = { user_id = bot_uin, nickname = nickname, content = segs }
-            else
-                add(text)
-            end
-        end
-    end
-    return nodes, count
+local function issue_url(date)
+    local _, template = resolve_feeds()
+    return (template:gsub("{date}", date))
 end
 
-local function chunk_text(text, max)
-    max = max or 1500
-    local out, buf, size = {}, {}, 0
-    local src = tostring(text) .. "\n"
-    for line in src:gmatch("([^\n]*)\n") do
-        if size + #line + 1 > max and #buf > 0 then
-            out[#out + 1] = table.concat(buf, "\n")
-            buf, size = {}, 0
-        end
-        buf[#buf + 1] = line
-        size = size + #line + 1
-    end
-    if #buf > 0 then out[#out + 1] = table.concat(buf, "\n") end
-    return out
+local function active()
+    return cfg("enabled", true) and cfg("delivery_mode", "poll") == "push"
 end
 
--- 解析推送目标列表：list 或逗号分隔字符串，去重、仅保留正整数 ID
-local function get_targets()
-    local raw = jn.config.get("target_groups")
-    local list, seen = {}, {}
-    local function push(v)
-        local id = tonumber(v)
-        if id and id > 0 and not seen[id] then
-            seen[id] = true
-            list[#list + 1] = id
-        end
-    end
-    if type(raw) == "table" then
-        for _, v in ipairs(raw) do push(v) end
-    elseif type(raw) == "string" and raw ~= "" then
-        for item in raw:gmatch("[^,,%s]+") do push(item) end
-    end
-    return list
-end
-
-
--- 图片会让合并转发接口超时；保留全部文本，单独出一份无图节点用于重试
-local function strip_images(nodes)
-    local out = {}
-    for _, n in ipairs(nodes) do
-        if type(n.content) == "string" then
-            out[#out + 1] = n
-        else
-            local segs = {}
-            for _, seg in ipairs(n.content or {}) do
-                if seg.type ~= "image" then segs[#segs + 1] = seg end
-            end
-            if #segs > 0 then
-                out[#out + 1] = { user_id = n.user_id, nickname = n.nickname, content = segs }
-            end
-        end
-    end
-    return out
-end
-
-local function send_to_target(target_type, target_id, nodes)
-    if #nodes == 0 then return false, "节点为空" end
-    local forward = cfg_bool("forward", true)
-
-    local function send_text(text)
-        if target_type == "private" then
-            return jn.onebot11.send_private_msg(target_id, text)
-        end
-        return jn.onebot11.send_group_msg(target_id, text)
-    end
-
-    -- 兜底：拼成少量文本，绝不逐节点发送
-    local function send_nodes_as_text()
-        local parts = {}
-        for _, n in ipairs(nodes) do
-            local content = n.content
-            if type(content) == "string" then
-                if content ~= "" then parts[#parts + 1] = content end
-            elseif type(content) == "table" then
-                local texts = {}
-                for _, seg in ipairs(content) do
-                    if seg.type == "text" and seg.data and seg.data.text then
-                        texts[#texts + 1] = seg.data.text
-                    end
-                end
-                local txt = table.concat(texts, "\n")
-                if txt ~= "" then parts[#parts + 1] = txt end
-            end
-        end
-        local chunks = chunk_text(table.concat(parts, "\n\n"), 1500)
-        for _, c in ipairs(chunks) do send_text(c) end
-        jn.log.warn(string.format("[%s] 合并转发不可用，已合并为 %d 条文本发送", PLUGIN_NAME, #chunks))
-        return true
-    end
-
-    if forward and target_type == "private" and jn.onebot11.send_private_forward_msg_sync then
-        local id, err = jn.onebot11.send_private_forward_msg_sync(target_id, nodes)
-        if err == nil then return true end
-        local err_s = tostring(err)
-        if err_s:lower():find("timeout", 1, true) then
-            jn.log.warn("[" .. PLUGIN_NAME .. "] 私聊合并转发等待回包超时（协议端通常已投递，不再重发以免重复）: " .. err_s)
-            return true
-        end
-        jn.log.warn("[" .. PLUGIN_NAME .. "] 私聊合并转发失败: " .. err_s)
-        return send_nodes_as_text()
-    end
-    if forward and target_type ~= "private" and jn.onebot11.send_group_forward_msg_sync then
-        local plain = strip_images(nodes)
-        local attempts = {
-            { nodes = nodes, label = "原始" },
-            { nodes = plain, label = "纯文本" },
-        }
-        for _, attempt in ipairs(attempts) do
-            local id, err = jn.onebot11.send_group_forward_msg_sync(target_id, attempt.nodes)
-            if err == nil then
-                jn.log.info(string.format("[%s] 群合并转发成功（%s，%d 节点）",
-                    PLUGIN_NAME, attempt.label, #attempt.nodes))
-                return true
-            end
-            local err_s = tostring(err)
-            if err_s:lower():find("timeout", 1, true) then
-                -- 协议端实际已发送但 WS 回包慢于 Go 超时，重试会导致群内重复刷两条以上
-                jn.log.warn(string.format("[%s] 群合并转发等待超时（%s，%d 节点），按已投递处理以防重复刷屏: %s",
-                    PLUGIN_NAME, attempt.label, #attempt.nodes, err_s))
-                return true
-            end
-            jn.log.warn(string.format("[%s] 群合并转发失败（%s，%d 节点）: %s",
-                PLUGIN_NAME, attempt.label, #attempt.nodes, err_s))
-        end
-        return send_nodes_as_text()
-    end
-    return send_nodes_as_text()
-end
-
--- 抓取并发送一期；返回 是否发送, 说明
-function push_briefing(force)
-    if state.running then return false, "正在执行" end
-    if not force and not cfg_bool("enabled", true) then return false, "已关闭" end
-
-    local target_type = cfg_string("target_type", "group")
-    local targets = get_targets()
-    if #targets == 0 then
-        -- 兼容旧配置键
-        local legacy = tonumber(cfg_string("target_group", ""))
-        if legacy then targets = { legacy } end
-    end
-    if #targets == 0 then
-        return false, "未配置推送目标（target_groups 为空）"
-    end
-
-    if not juya then
-        return false, "juya 模块未加载"
-    end
-    state.running = true
-    local ok_call, sent_ok, sent_msg = pcall(function()
-        local feeds = resolve_feeds()
-        local today = os.date("%Y-%m-%d")
-        local url, html, source, err = juya.fetch_issue(feeds, today)
-        if not url then
-            jn.log.warn("[" .. PLUGIN_NAME .. "] 抓取失败: " .. tostring(err))
-            return false, tostring(err)
-        end
-
-        local issue_date = juya.issue_date(url) or ""
-        if not force and issue_date ~= "" and issue_date ~= today then
-            jn.log.info(string.format("[%s] 当期日期 %s 不是今天（%s），今日未出刊，跳过", PLUGIN_NAME, issue_date, today))
-            return false, "今日未出刊"
-        end
-
-        local cache_key = "sent:" .. (issue_date ~= "" and issue_date or url)
-        -- 按群去重：Bot 侧 cache.get 仅解 JSON 对象，兼容旧数值键须同时检查 cache.exists
-        local function is_group_sent(ck)
-            if jn.cache.get(ck) ~= nil then return true end
-            if jn.cache.exists and jn.cache.exists(ck) == 1 then return true end
-            return false
-        end
-        local pending = {}
-        for _, gid in ipairs(targets) do
-            if force or not is_group_sent(cache_key .. ":" .. gid) then
-                pending[#pending + 1] = gid
-            end
-        end
-        if #pending == 0 then
-            jn.log.info("[" .. PLUGIN_NAME .. "] 本期已发送过: " .. cache_key)
-            return false, "已发送"
-        end
-
-        local cats = juya.parse_issue(html)
-        if #cats == 0 then
-            jn.log.warn("[" .. PLUGIN_NAME .. "] 页面解析为空: " .. url)
-            return false, "解析为空"
-        end
-
-        local bili = html:match("https?://www%.bilibili%.com/video/BV%w+") or ""
-        local nodes, count = build_nodes(
-            cats,
-            cfg_num("max_items", 70),
-            cfg_num("links_max", 6),
-            cfg_string("node_nickname", "橘鸦·AI早报"),
-            issue_date,
-            bili
-        )
-        local ok_list, fail_list = {}, {}
-        for _, gid in ipairs(pending) do
-            local sent, send_err = send_to_target(target_type, gid, nodes)
-            if sent then
-                ok_list[#ok_list + 1] = tostring(gid)
-                jn.cache.set(cache_key .. ":" .. gid, { ts = os.time() }, 7 * 86400)
-            else
-                fail_list[#fail_list + 1] = tostring(gid) .. "(" .. tostring(send_err) .. ")"
-            end
-        end
-        if #ok_list == 0 then
-            jn.log.error("[" .. PLUGIN_NAME .. "] 全部目标发送失败: " .. table.concat(fail_list, ", "))
-            return false, table.concat(fail_list, ", ")
-        end
-        if #fail_list > 0 then
-            jn.log.warn("[" .. PLUGIN_NAME .. "] 部分目标失败: " .. table.concat(fail_list, ", "))
-        end
-
-        state.last_sent_date = issue_date
-        jn.log.info(string.format("[%s] 早报已发送到 %s（来源=%s，节点=%d，新闻=%d）",
-            PLUGIN_NAME, table.concat(ok_list, ","), tostring(source), #nodes, count))
-        return true, nil
-    end)
-    state.running = false
-
-    if not ok_call then
-        jn.log.error("[" .. PLUGIN_NAME .. "] 执行异常: " .. tostring(sent_ok))
-        return false, tostring(sent_ok)
-    end
-    return sent_ok, sent_msg
-end
-
--- ============================================================================
--- 3. 定时器（30s 轮询）
--- ============================================================================
--- "HH:MM" → 当日分钟数；非法返回 nil
-local function hhmm_to_min(v)
-    local h, m = tostring(v):match("^(%d%d?):(%d%d)$")
-    if not h then return nil end
-    return tonumber(h) * 60 + tonumber(m)
-end
-
-local function check_timer()
-    local today = os.date("%Y-%m-%d")
-    local now_min = tonumber(os.date("%H")) * 60 + tonumber(os.date("%M"))
-    local target = cfg_string("send_time", "11:30")
-    local target_min = hhmm_to_min(target)
-    -- 补发窗口：错过精确分钟（重载/重启/回调阻塞）后仍能在窗口内补发，0 = 不补发
-    local catchup = cfg_num("catchup_hours", 3) * 60
-
-    if target_min and state.last_check_date ~= today then
-        local late = now_min - target_min
-        if late >= 0 and (late == 0 or (catchup > 0 and late <= catchup)) then
-            state.last_check_date = today
-            if late > 0 then
-                jn.log.info(string.format("[%s] 发送时间 %s 已过 %d 分钟，仍在补发窗口内，立即补发", PLUGIN_NAME, target, late))
-            else
-                jn.log.info(string.format("[%s] 到达发送时间 %s，抓取当期早报...", PLUGIN_NAME, target))
-            end
-            push_briefing(false)
-        elseif late > catchup and catchup >= 0 then
-            -- 超出补发窗口：当天放弃，记一次避免反复判断
-            state.last_check_date = today
-            jn.log.warn(string.format("[%s] 发送时间 %s 已过 %d 分钟，超出补发窗口（%s 小时），今日不发送",
-                PLUGIN_NAME, target, late, tostring(cfg_num("catchup_hours", 3))))
-        end
-    end
-
-    -- 手动触发：开关打开后执行一次（force，忽略日期与去重）
-    if not cfg_bool("manual_trigger", false) then
-        state.manual_done = false -- 开关关回后可再次触发
-    elseif not state.manual_done then
-        state.manual_done = true
-        jn.log.info("[" .. PLUGIN_NAME .. "] 检测到立即触发开关，执行一次推送")
-        if jn.timer and jn.timer.after then
-            jn.timer.after(0.5, { action = "manual_push" })
-        else
-            push_briefing(true)
-        end
-    end
-
-    if jn.timer and jn.timer.after then
-        state.timer_id = jn.timer.after(30, { action = "daily_check" })
-    end
-end
-
-function on_timer_response(req_id, ctx, result, err)
-    if err then
-        jn.log.warn("[" .. PLUGIN_NAME .. "] 定时器回调异常: " .. tostring(err))
+local function sync()
+    if os.time() < next_sync then return end
+    next_sync = os.time() + 300
+    local url = cfg("watcher_url", ""):gsub("/+$", "")
+    local client, token = cfg("watcher_client", "neo2-juya"), cfg("watcher_token", "")
+    local rss = resolve_feeds()
+    if url == "" or not client:match("^[%w_%-]+$") or token == "" then
+        if active() then jn.log.warn("[juya] 主动模式需配置 watcher 地址、独立客户端和令牌") end
         return
     end
-    if type(ctx) ~= "table" then return end
-    if ctx.action == "daily_check" then
-        check_timer()
-    elseif ctx.action == "manual_push" then
-        push_briefing(true)
+    local body = '{"plugin":"juya_briefing","feeds":{}}'
+    if active() and rss ~= "" then
+        local _, deadline = window()
+        body = jn.json.encode({plugin = "juya_briefing", feeds = {juya = {
+            policy = "daily", url = rss, interval_seconds = math.floor(cfg("watch_interval_minutes", 5) * 60),
+            active_hours = cfg("active_hours", "07:00-15:00"), deadline_minute = deadline, notify_updates = true,
+        }}})
+    end
+    local id = jn.http.post_async(url .. "/api/subscriptions/" .. client, "application/json", body,
+        {headers = {Authorization = "Bearer " .. token}, ctx = {stage = "sync"}})
+    if not id or id == 0 then next_sync = 0 end
+end
+
+local function wake()
+    if scheduled then return end
+    scheduled = true
+    jn.timer.after(0.3, {action = "pump"})
+end
+
+-- 同一期只有一个自动入口。订正递增版本，使旧 HTTP 回包失效。
+local function insert(slot, date, action, body, update)
+    local conflict = update and [[DO UPDATE SET issue_date=excluded.issue_date,action=excluded.action,
+        body=excluded.body,revision=]] .. inbox .. [[.revision+1,retry_at=0,attempts=0]] or "DO NOTHING"
+    exec("INSERT INTO " .. inbox .. [[ (slot,issue_date,action,body,revision,retry_at,attempts)
+        VALUES (?,?,?,?,1,0,0) ON CONFLICT(slot) ]] .. conflict, {slot, date, action, body})
+end
+
+local function receive(event)
+    local hook = event.webhook
+    local data = hook and hook.payload
+    if not hook or hook.method ~= "POST" or type(data) ~= "table" or type(data.item) ~= "table"
+        or (data.event ~= "rss.new_item" and data.event ~= "rss.updated_item") then
+        return false, "invalid event"
+    end
+    local date, minute = clock()
+    local _, deadline = window()
+    local link = tostring(data.item.link or ""):gsub("/$", "")
+    if not active() or data.source_id ~= "juya" or minute >= deadline
+        or link ~= issue_url(date):gsub("/$", "") or not link:find("/issues/" .. date, 1, true) then
+        return true, "filtered"
+    end
+    init()
+    if not delivery.needed(date, "auto") then return true, "filtered" end
+    insert("auto", date, "auto", data.item.content or "", true)
+    wake()
+    return true, "accepted"
+end
+
+function on_webhook(event)
+    local ok, result, reply = pcall(receive, event)
+    if ok then return result, reply end
+    jn.log.warn("[juya] 收件失败 " .. tostring(result))
+    return false, "retry"
+end
+
+local function finish(row)
+    if row.slot == "manual" then
+        exec("UPDATE " .. inbox .. " SET action='done',body='' WHERE slot='manual'")
+    else
+        exec("DELETE FROM " .. inbox .. " WHERE slot=? AND revision=?", {row.slot, row.revision})
+    end
+    wake()
+end
+
+local function retry(row, reason, unpublished)
+    local count = tonumber(row.attempts) + 1
+    if row.slot ~= "auto" and count >= 4 then
+        jn.log.warn("[juya] 手动请求未完成 " .. reason)
+        return finish(row)
+    end
+    local delay = unpublished and 300 or math.min(300, 30 * 2 ^ math.min(count - 1, 4))
+    exec("UPDATE " .. inbox .. " SET retry_at=?,attempts=? WHERE slot=? AND revision=?",
+        {os.time() + delay, count, row.slot, row.revision})
+    jn.log.warn("[juya] " .. reason .. "，" .. delay .. " 秒后重试")
+end
+
+local function prepare(row, body)
+    if not body or body == "" then return false end
+    local canonical = body:match('<link[^>]-rel="canonical"[^>]-href="([^"]+)"')
+    if canonical and canonical:gsub("/$", "") ~= issue_url(row.issue_date):gsub("/$", "") then return false end
+    local cats = juya.parse_issue(body)
+    if #cats == 0 then return false end
+    local date = row.issue_date
+    local plan = render.plan(date, issue_url(date), body, cats)
+    if plan then delivery.enqueue(date, row.action, plan)
+    else
+        jn.log.info("[juya] 分类或条数设置已排除所有新闻")
+        if row.action == "auto" then
+            exec("UPDATE " .. inbox .. " SET action='done',body='' WHERE slot='auto'")
+            return true
+        end
+    end
+    finish(row)
+    return true
+end
+
+local function fetch(row, stage)
+    local url = stage == "rss" and resolve_feeds() or issue_url(row.issue_date)
+    local id = jn.http.get_async(url, {ctx = {stage = stage, slot = row.slot, revision = row.revision}})
+    if not id or id == 0 then return retry(row, "无法提交抓取请求") end
+    fetching = {id = id, until_ts = os.time() + 90}
+end
+
+local function allowed(row)
+    if row.action == "preview" then return true end
+    local today, minute = clock()
+    if today ~= row.issue_date then return false end
+    if row.action ~= "auto" then return true end
+    local start, deadline = window()
+    return minute < deadline and (minute >= start or (active() and cfg("send_on_publish", true)))
+end
+
+local function response(id, ctx, result, err)
+    if ctx.stage == "sync" then
+        if err or not result or tonumber(result.status) ~= 204 then
+            next_sync = 0
+            jn.log.warn("[juya] watcher 同步失败 " .. tostring(result and result.status or "network"))
+        end
+        return
+    end
+    if not fetching or id ~= fetching.id then return end
+    fetching = nil
+    if not cfg("enabled", true) then return end
+    local row = query("SELECT * FROM " .. inbox .. " WHERE slot=? AND revision=?", {ctx.slot, ctx.revision})[1]
+    if not row or row.action == "done" or not allowed(row) then return wake() end
+    local status = tonumber(result and result.status)
+    local body = not err and status == 200 and result.body or ""
+    if ctx.stage == "rss" then body = juya.from_feed(body, issue_url(row.issue_date)) end
+    if prepare(row, body) then return end
+    if ctx.stage == "rss" and cfg("content_source", "auto") == "auto" then return fetch(row, "html") end
+    retry(row, ctx.stage .. " 尚未出刊或正文不可用 " .. tostring(status or "network"), status == 404 or status == 200)
+end
+
+function on_http_response(id, ctx, result, err)
+    local ok, msg = pcall(response, id, ctx, result, err)
+    if not ok then jn.log.error("[juya] HTTP 回调失败 " .. tostring(msg)) end
+end
+
+local function pump()
+    if not cfg("enabled", true) then return end
+    init()
+    local today, minute = clock()
+    local _, deadline = window()
+    if delivery.step(today, minute >= deadline) then return wake() end
+    if fetching and os.time() < fetching.until_ts then return end
+    local rows = query("SELECT * FROM " .. inbox ..
+        " WHERE action<>'done' AND retry_at<=? ORDER BY slot DESC", {os.time()})
+    for _, row in ipairs(rows) do
+        if allowed(row) then
+            if not delivery.needed(row.issue_date, row.action) then return finish(row) end
+            local source = cfg("content_source", "auto")
+            if source ~= "html" and prepare(row, row.body) then return end
+            local rss = resolve_feeds()
+            if source == "rss" and rss == "" then return retry(row, "未配置 RSS") end
+            return fetch(row, (source == "html" or rss == "") and "html" or "rss")
+        end
     end
 end
 
--- 外部 CronJob 触发（redrock_cron_msg 等）也支持
-function on_cronjob(event)
-    jn.log.info("[" .. PLUGIN_NAME .. "] 收到 CronJob 触发，抓取当期早报...")
-    push_briefing(true)
+local function tick()
+    sync()
+    init()
+    local trigger = cfg("manual_trigger", false)
+    if not trigger and trigger_state ~= false then
+        exec("DELETE FROM " .. inbox .. " WHERE slot='manual'")
+        trigger_state = false
+    end
+    if not cfg("enabled", true) then return end
+    local today, minute = clock()
+    local start, deadline = window()
+    if cleanup_date ~= today then
+        exec("DELETE FROM " .. inbox .. " WHERE slot<>'manual' AND issue_date<>?", {today})
+        delivery.cleanup()
+        cleanup_date = today
+    end
+    if trigger and not trigger_state then
+        local action = cfg("manual_action", "check")
+        local date = action == "preview" and cfg("manual_date", today) or today
+        if (action == "preview" or action == "check" or action == "force")
+            and date:match("^%d%d%d%d%-%d%d%-%d%d$") then
+            insert("manual", date, action, "", false)
+        else
+            jn.log.warn("[juya] 手动操作或预览日期格式错误")
+        end
+        trigger_state = true
+    end
+    if minute >= start and minute < deadline and (not active() or cfg("fallback_enabled", true))
+        and delivery.needed(today, "auto") then
+        insert("auto", today, "auto", "", false)
+    end
+    pump()
 end
 
--- ============================================================================
--- 4. 启动
--- ============================================================================
-jn.log.info("[" .. PLUGIN_NAME .. "] 橘鸦早报插件已加载")
-
-if jn.timer and jn.timer.after then
-    state.timer_id = jn.timer.after(10, { action = "daily_check" })
+function on_cronjob()
+    if not cfg("enabled", true) then return end
+    init()
+    local today = clock()
+    insert("cron", today, "check", "", false)
+    wake()
 end
+
+function on_timer_response(_, ctx)
+    local task = pump
+    if ctx.action == "tick" then
+        jn.timer.after(30, {action = "tick"})
+        task = tick
+    elseif ctx.action == "pump" then scheduled = false
+    else return end
+    local ok, err = pcall(task)
+    if not ok then jn.log.error("[juya] 调度失败 " .. tostring(err)) end
+end
+
+jn.timer.after(1, {action = "tick"})
