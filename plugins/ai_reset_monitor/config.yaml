@@ -87,10 +87,28 @@ configs:
       - scheduled_reset
       - rule_change
 
+  - key: watcher_url
+    type: string
+    label: RSS Watcher 内网地址
+    description: "启用主动来源时填写，例如 http://rss-watcher:8080。删除最后一个主动源时请先保留连接配置，等待同步完成。"
+    default: ""
+
+  - key: watcher_client
+    type: string
+    label: Watcher 客户端标识
+    description: "对应 clients.json 中的实例名称，每个卷娘实例独立使用一个标识。"
+    default: ""
+
+  - key: watcher_token
+    type: string
+    label: Watcher 同步令牌
+    description: "对应 clients.json 的 sync_token。回调使用 Neo Webhook 自己的令牌。"
+    default: ""
+
   - key: reset_sources
     type: list
     label: 重置信源（默认不接入任何站点）
-    description: "每行 解析器|产品键或*|显示名|地址。支持 whenreset_json、agy_json、whenaireset_rss、whenreset_rss、rss、atom、x_rss、baidu_notices、aliyun_notices。aliyun_notices 需追加 |公告详情地址前缀。推荐配置见插件 README。"
+    description: "每行 解析器|产品键或*|显示名|地址。旧格式沿用全局定时。可加 poll:15: 指定分钟数，x_rss、rss、atom 还可用 push:5:x_rss:all（主动逐条送审）或 push:5:x_rss:keyword（关键词初筛）。完整解析器和示例见 README。"
     default: []
 
   - key: x_rss_template
@@ -102,7 +120,7 @@ configs:
   - key: x_accounts
     type: list
     label: X 订阅账号
-    description: "每行 产品键|账号名，可带 @。需要单独设置订阅地址时可改用重置信源中的 x_rss。"
+    description: "每行 产品键|账号名，可带 @。可选 push:5:all|codex|账号名 或 poll:15:keyword|codex|账号名。需要单独设置订阅地址时请用重置信源中的 x_rss。"
     default: []
 
   - key: status_sources

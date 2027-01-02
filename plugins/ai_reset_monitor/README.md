@@ -15,6 +15,33 @@ whenreset_json|*|WhenReset|https://data.whenreset.dev/resets.json
 
 > **注意**　手动诊断会真实发送消息。`test_group` 留空时会发往第一个订阅群。回放小时数大于 0 时会逐条发送历史提醒。诊断和回放不会更新正常轮询的去重基线。
 
+## 每个来源选择定时或主动
+
+旧配置继续按原有间隔运行。仅使用定时模式时，无需部署 watcher 或启用 Neo Webhook。在 `reset_sources` 中，每个来源只添加一次。
+
+| 示例 | 行为 |
+| --- | --- |
+| `x_rss\|codex\|示例\|http://rsshub:1200/twitter/user/example` | 卷娘按全局重置轮询间隔读取，保留原有关键词初筛 |
+| `poll:15:whenreset_json\|*\|聚合\|https://data.whenreset.dev/resets.json` | 卷娘每 15 分钟读取，仍遵守接口缓存 |
+| `poll:10:x_rss:keyword\|codex\|示例\|http://rsshub:1200/twitter/user/example` | 卷娘每 10 分钟读取，先做关键词初筛 |
+| `push:5:x_rss:all\|codex\|示例\|http://rsshub:1200/twitter/user/example` | watcher 每 5 分钟检查，新增条目逐条回调，卷娘去重后交给模型判断 |
+| `push:5:atom:keyword\|claude\|公告\|https://example.org/feed.atom` | watcher 每 5 分钟检查，卷娘先做关键词初筛，再交给模型 |
+
+- 间隔为 1–1440 的整数分钟。显式指定的间隔独立于全局重置轮询开关。状态页及其备用源沿用状态页设置。旧的 `extra_rss_feeds` 可迁到 `reset_sources` 选择模式。
+- `push` 和 `all` / `keyword` 适用于 `x_rss`、`rss`、`atom`。省略筛选后缀沿用旧规则。建议少量重要账号使用 `all` 以捕获短回复，普通时间线使用 `keyword` 控制调用量。模型仍需判断是否相关，消息仍受置信度、群订阅、事件类型和静默时段限制。
+- `x_accounts` 使用同一模板时也能逐行指定模式，例如 `push:5:all|codex|example`、`poll:15:keyword|claude|another`。避免同时在两个列表配置同一来源，重复时仅第一行生效。
+
+### 接入 rss-watcher
+
+1. 按独立项目 [rss-watcher](https://github.com/JuanNiangDev/JuanNiang-RSSHub-Watcher) 的 README 部署 Compose 服务。确保 watcher 能访问订阅地址和 Neo，Neo 能访问 watcher。主动抓取使用 watcher 的网络环境。RSSHub 按自身缓存策略刷新，建议检查间隔与缓存时间匹配。
+2. 启用 Neo 的 Webhook 适配器并配置令牌。将内网回调地址 `http://<Neo服务名>:8091/webhook/ai_reset_monitor` 和该令牌填入 watcher 的 `clients.json`。为每个实例另设独立的同步令牌。
+3. 在插件中设置 `watcher_url`（如 `http://rss-watcher:8080`）、`watcher_client`（客户端标识）、`watcher_token`（同步令牌）。添加主动源并保存。无需在 watcher 中维护来源或单独配置模型。
+4. 首次心跳同步已订阅产品的主动源，变更后按心跳同步，每 5 分钟重新核对。首次非空抓取仅建基线。删除、切回定时或关闭插件内总开关会在同步后清除相应订阅及 watcher 未投递条目。停用服务前请先清空主动源并确认同步成功，再移除连接信息或卸载插件。
+
+主动源不参加自动轮询、状态联动和 CronJob 抓取。手动诊断或回放会按原流程直接读取全部匹配来源。Webhook 回执表示条目已过滤、重复或成功写入数据库。模型调用失败时，插件保留待处理条目，约两分钟后重试。可通过 watcher 的订阅状态接口检查基线、最近抓取时间和待投递数量。
+
+主动源使用 `lookback_minutes` 和该来源间隔加 15 分钟两者中的较大值作为有效窗口。watcher 将历史回填记为已见，插件在处理收件箱时再次检查时效，过期帖子不调用模型、不播报。X 条目缺少发布时间时尝试从原帖 ID 恢复时间。历史预告只作为参考，含糊短回复需要原文或直接引用佐证。
+
 ## 选择重置来源
 
 `reset_sources` 每行填写 `解析器|产品键或*|显示名|完整地址`。`*` 表示按来源内容识别产品，最终仍按群订阅分发。显示名会出现在通知中。以下示例可单独使用，也可以按需组合。

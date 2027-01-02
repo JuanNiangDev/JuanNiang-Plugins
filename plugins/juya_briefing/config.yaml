@@ -2,68 +2,185 @@ configs:
   - key: enabled
     type: bool
     label: "启用橘鸦早报推送"
-    description: "关闭后定时任务不再发送（手动触发也跳过）"
+    description: "关闭后停止全部发送并清空本客户端订阅"
     default: true
 
   - key: target_type
     type: string
     label: "推送目标类型"
-    description: "group=发到群；private=发给个人 QQ（测试用）"
+    description: "group 发群，private 仅发列表中的第一个 QQ"
     default: "group"
 
   - key: target_groups
     type: list
     label: "推送目标列表"
-    description: "target_type=group 时为群号列表（可配多个，逐群发送）；private 时取第一项作为 QQ 号。默认空，未配置时不发送"
+    description: "群号或测试 QQ，默认不发送"
     default: []
+
+  - key: delivery_mode
+    type: string
+    label: "投递模式"
+    description: "poll 定时拉取，push 接收 watcher 回调"
+    default: "poll"
 
   - key: send_time
     type: string
-    label: "每日发送时间"
-    description: "HH:MM 格式，默认 11:30；当天没出刊则跳过，不补发"
+    label: "北京时间"
+    description: "定时发送时间或主动模式的兜底时间，使用 HH:MM"
     default: "11:30"
 
   - key: catchup_hours
     type: string
     label: "补发窗口（小时）"
-    description: "发送时间已过但没发出去（插件重载/容器重启/回调阻塞）时，在窗口内仍补发当日早报；0 = 不补发，只在发送时间当分钟发"
+    description: "从发送时间算起，当日有效。0 仅允许该分钟开始发送"
     default: "3"
+
+  - key: send_on_publish
+    type: bool
+    label: "出刊即发"
+    description: "主动模式关闭此项时暂存新刊，到发送时间再发"
+    default: true
+
+  - key: fallback_enabled
+    type: bool
+    label: "定时兜底"
+    description: "主动模式到点仍未收到新刊时自行抓取"
+    default: true
 
   - key: feeds
     type: list
     label: "数据源"
-    description: "第一项为 RSS 地址；第二项为当期页面模板（{date} 会替换成当天日期）。当期页面 404 时回退 RSS 最新一期，日期不是今天则不发送"
-    default:
-      - "https://daily.juya.uk/rss.xml"
-      - "https://daily.juya.uk/issues/{date}/"
+    description: "RSS 地址和带 {date} 的期号页模板。主动模式需提供 RSS"
+    default: ["https://daily.juya.uk/rss.xml","https://daily.juya.uk/issues/{date}/"]
+
+  - key: content_source
+    type: string
+    label: "正文来源"
+    description: "auto 优先 RSS 全文，缺失时回退网页。rss 或 html 只用指定格式"
+    default: "auto"
+
+  - key: watcher_url
+    type: string
+    label: "watcher 地址"
+    description: "例如 http://rss-watcher:8080"
+    default: ""
+
+  - key: watcher_client
+    type: string
+    label: "独立客户端标识"
+    description: "须与 clients.json 对应，不能与其他插件共用"
+    default: "neo2-juya"
+
+  - key: watcher_token
+    type: string
+    label: "订阅同步令牌"
+    description: "填写此客户端的 sync_token"
+    default: ""
+
+  - key: watch_interval_minutes
+    type: string
+    label: "主动探测间隔（分钟）"
+    description: "1 至 1440"
+    default: "5"
+
+  - key: active_hours
+    type: string
+    label: "主动探测时段"
+    description: "北京时间 HH:MM-HH:MM，结束时间不包含在内"
+    default: "07:00-15:00"
 
   - key: max_items
     type: string
-    label: "最多推送新闻条数"
-    description: "跨分类合计上限，默认 70；超出部分丢弃"
-    default: "70"
+    label: "新闻总数上限"
+    description: "按原顺序筛选后计数，-1 不限"
+    default: "-1"
 
+  - key: category_allowlist
+    type: list
+    label: "仅包含分类"
+    description: "填写原始分类名，空列表包含全部"
+    default: []
+
+  - key: category_blocklist
+    type: list
+    label: "排除分类"
+    description: "优先于包含列表"
+    default: []
+
+  - key: include_overview
+    type: bool
+    label: "展示概览"
+    description: "按筛选后的新闻重新编号"
+    default: true
+
+  - key: include_links
+    type: bool
+    label: "展示新闻来源"
+    description: "保留报头的期号和视频链接"
+    default: true
 
   - key: links_max
     type: string
-    label: "每条新闻最多来源链接数"
-    description: "同一事件多家报道时，最多列几个来源链接（默认 6）"
+    label: "每条新闻的链接上限"
+    description: "-1 不限"
     default: "6"
+
+  - key: include_images
+    type: bool
+    label: "展示新闻配图"
+    description: "纯文本模式不含图片"
+    default: true
+
+  - key: max_images
+    type: string
+    label: "每条新闻的配图上限"
+    description: "-1 不限"
+    default: "-1"
 
   - key: node_nickname
     type: string
-    label: "转发卡片展示昵称"
-    description: "合并转发卡片里各消息节点显示的名字"
+    label: "转发节点昵称"
+    description: "用于合并转发"
     default: "橘鸦·AI早报"
 
   - key: forward
     type: bool
-    label: "使用合并转发"
-    description: "开启则整期做成一条合并转发；关闭则按节点逐条发送纯文本"
+    label: "合并转发"
+    description: "关闭后分段发送纯文本"
     default: true
+
+  - key: forward_max_nodes
+    type: string
+    label: "转发分片节点上限"
+    description: "按折叠前的报头、概览和新闻节点计数"
+    default: "80"
+
+  - key: fold_categories
+    type: bool
+    label: "按分类折叠"
+    description: "每片内同分类的新闻合成一张嵌套转发卡片"
+    default: false
 
   - key: manual_trigger
     type: bool
-    label: "立即触发一次"
-    description: "保存配置时若打开，立即抓取并推送当期（忽略时间与去重），执行后请手动关回"
+    label: "手动执行一次"
+    description: "保存开启后触发一次，再次执行前先关闭并保存"
     default: false
+
+  - key: manual_action
+    type: string
+    label: "手动操作"
+    description: "check 补缺，force 强制整期重发，preview 私聊预览"
+    default: "check"
+
+  - key: manual_date
+    type: string
+    label: "预览期号"
+    description: "仅预览有效，格式 YYYY-MM-DD，留空为今天"
+    default: ""
+
+  - key: preview_user
+    type: string
+    label: "预览 QQ"
+    description: "预览只发到此 QQ，不影响正式发送记录"
+    default: ""

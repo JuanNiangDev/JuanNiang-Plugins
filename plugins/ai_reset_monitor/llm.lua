@@ -97,7 +97,7 @@ banked_reset 为实际发放可留存的重置次数或重置卡。功能上线�
 scheduled_reset 为明确预告，保留截止时间与预计生效时间的区别。rule_change 为额度、倍率或刷新规则的实质变化。仅保留明示的套餐、有效期和刷新变化。历史记录只帮助理解短回复，不沿用旧通知的措辞或推断。
 示例：仅预告 Codex 将在北京时间 08:00 前重置时，title 写“Codex 将在 08:00 前重置额度”，其余展示字段留空。
 云厂商或模型团队发帖不代表所有产品都受影响。确认具体 AI 服务、套餐和额度变化。只有标题、调价、促销、模型上新、基础设施维护或笼统的权益升级，未明确改变额度或刷新规则时判 unrelated。公告发布日期不等于生效日期。
-unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关更新。只有短回复的上下文能明确对应同产品的重置预告，才可把 done 等识别为完成。不得把历史预告当成本次事实。
+unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关更新。仅凭同产品历史预告、作者身份或时间吻合，不能认定本次已重置。短回复如 “It is time”“Done” 必须有本帖明确的额度重置表述，或带有能直接对应本轮重置的被回复、引用原文，才能判定启动或完成，否则判 unrelated。不要把过去的事件写成当前新变化。
 同一帖同时报告上一轮完成和下一轮预告时，分句说明两轮。区分 Grok 与 Grok Bot、Antigravity 与 Gemini CLI。未明确全员、全付费用户时禁止扩大范围；is_major 仅用于明确覆盖全员或全付费用户的重置、发卡。正文最多 180 字。]]
         end
         if need_persona_text then
@@ -122,6 +122,9 @@ unrelated 包括个人额度倒计时、提问、玩笑、转述猜测和无关�
         end
         if cand.scope and cand.scope ~= "" then
             parts[#parts + 1] = "已知适用范围: " .. cand.scope
+        end
+        if not is_status then
+            parts[#parts + 1] = "当前核对时间(北京时间): " .. common.format_cst(os.time())
         end
         if cand.notice_date then
             parts[#parts + 1] = "公告日期(北京时间): " .. cand.notice_date

@@ -111,6 +111,16 @@ return function(jn)
         return n
     end
 
+    -- 主动来源按自身间隔计算余量，定时来源沿用原来的全局间隔。
+    function M.fresh_window(src)
+        local minutes = src.minutes or 0
+        if src.mode ~= "push" then
+            minutes = math.max(minutes, M.cfg_num("poll_interval_minutes", 60),
+                M.cfg_num("status_poll_interval_minutes", 20))
+        end
+        return math.ceil(math.max(5, M.cfg_num("lookback_minutes", 60), minutes + 15) * 60)
+    end
+
     function M.cfg_string(key, default)
         local v = jn.config.get(key)
         if v == nil then return default end

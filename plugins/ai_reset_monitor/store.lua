@@ -6,6 +6,7 @@ return function(jn, common)
     local TABLE_SEEN = "pluggin_ai_reset_monitor_seen"
     local TABLE_PENDING = "pluggin_ai_reset_monitor_pending"
     local TABLE_PROBE = "pluggin_ai_reset_monitor_probe_state"
+    local TABLE_INBOX = "pluggin_ai_reset_monitor_inbox"
 
     local db_ready = false
     local mem_seen = {}
@@ -46,6 +47,14 @@ return function(jn, common)
             CREATE INDEX IF NOT EXISTS idx_arm_pending_gid
                 ON ]] .. TABLE_PENDING .. [[ (group_id, id);
 
+            CREATE TABLE IF NOT EXISTS ]] .. TABLE_INBOX .. [[ (
+                event_key VARCHAR(255) PRIMARY KEY,
+                source_id VARCHAR(128) NOT NULL,
+                payload_json TEXT NOT NULL,
+                retry_at BIGINT NOT NULL DEFAULT 0,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            );
+
             CREATE TABLE IF NOT EXISTS ]] .. TABLE_PROBE .. [[ (
                 probe_key VARCHAR(128) PRIMARY KEY,
                 product VARCHAR(64) NOT NULL DEFAULT '',
@@ -64,6 +73,31 @@ return function(jn, common)
         else
             db_ready = true
         end
+    end
+
+    function M.receive(source_id, cand)
+        M.init()
+        local _, err = jn.database.exec("INSERT INTO " .. TABLE_INBOX ..
+            " (event_key, source_id, payload_json) VALUES (?, ?, ?) ON CONFLICT (event_key) DO NOTHING",
+            { cand.event_key, source_id, jn.json.encode(cand) })
+        return not err
+    end
+
+    function M.next_received()
+        M.init()
+        local rows = jn.database.query("SELECT event_key, source_id, payload_json FROM " .. TABLE_INBOX ..
+            " WHERE retry_at <= ? ORDER BY created_at LIMIT 1", { os.time() })
+        return rows and rows[1]
+    end
+
+    function M.finish_received(key, discard)
+        if not discard then
+            -- 模型不可用或写入已见表失败时保留待处理项。
+            jn.database.exec("UPDATE " .. TABLE_INBOX .. " SET retry_at = ? WHERE event_key = ?", { os.time() + 120, key })
+        end
+        local check = discard and "" or (" AND EXISTS (SELECT 1 FROM " .. TABLE_SEEN .. " WHERE event_key = ?)")
+        jn.database.exec("DELETE FROM " .. TABLE_INBOX .. " WHERE event_key = ?" .. check,
+            discard and { key } or { key, key })
     end
 
     local function cache_key(event_key)
