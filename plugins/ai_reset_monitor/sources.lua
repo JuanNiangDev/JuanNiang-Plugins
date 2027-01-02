@@ -357,6 +357,18 @@ return function(jn, common)
         local last_status = {}
         local function add(key, index, kind, token, name, url, summary)
             local status = key == "status_sources"
+            local mode, minutes, parser = kind:match("^(%a+):(%d+):(.+)$")
+            minutes = tonumber(minutes)
+            kind = parser or kind
+            local base, filter = kind:match("^([%w_]+):(%a+)$")
+            if base ~= "fallback" and filter then kind = base else filter = nil end
+            local stream = kind == "rss" or kind == "atom" or kind == "x_rss"
+            if (mode and (status or (mode ~= "poll" and mode ~= "push") or minutes < 1 or minutes > 1440))
+                or (mode == "push" and not stream)
+                or (filter and (not stream or (filter ~= "all" and filter ~= "keyword"))) then
+                errors[#errors + 1] = key .. " 第 " .. index .. " 行模式、间隔或过滤规则无效"
+                return
+            end
             local fallback = status and kind:match("^fallback:(.+)$")
             kind = fallback or kind
             local valid = status and status_kinds or reset_kinds
@@ -389,6 +401,7 @@ return function(jn, common)
             seen[id] = true
             local src = {
                 id = id, kind = kind, product = product, name = name, url = url,
+                mode = mode or "poll", minutes = minutes, filter = filter,
                 summary_url = summary, proxy = proxy_for(url, product, kind),
             }
             if fallback then
@@ -415,9 +428,11 @@ return function(jn, common)
             read_list("reset_sources")
             local template = common.cfg_string("x_rss_template", "")
             for i, line in ipairs(common.cfg_list("x_accounts")) do
-                local product, handle = line:match("^([%w_%-]+)%s*|%s*@?([%w_]+)$")
+                local prefix, rule, rest = line:match("^(%a+:%d+:)(%a+)|(.+)$")
+                local product, handle = (rest or line):match("^([%w_%-]+)%s*|%s*@?([%w_]+)$")
                 if handle and template:find("{handle}", 1, true) then
-                    add("x_accounts", i, "x_rss", product, "@" .. handle, (template:gsub("{handle}", handle)))
+                    local kind = prefix and (prefix .. "x_rss:" .. rule) or "x_rss"
+                    add("x_accounts", i, kind, product, "@" .. handle, (template:gsub("{handle}", handle)))
                 else
                     errors[#errors + 1] = "x_accounts 第 " .. i .. " 行账号或地址模板无效"
                 end
@@ -434,6 +449,23 @@ return function(jn, common)
     -- ----------------------------------------------------------------
     -- RSS 2.0 / Atom XML 解析（提取前 N 条）
     -- ----------------------------------------------------------------
+    -- 两种入口共用过滤规则和去重键，跨来源的同一条 X 公告只处理一次。
+    function M.reset_item(src, it)
+        local combined = it.title == it.desc and it.title or (it.title .. "\n" .. it.desc)
+        local is_x = src.kind == "x_rss"
+        local default_all = not src.filter and not is_x and src.product
+        if src.filter ~= "all" and not default_all and not M.looks_like_reset_tweet(combined, is_x) then return end
+        local xid = it.x_status_id
+        local ref = it.link ~= "" and it.link or (it.guid ~= "" and (src.id .. "|" .. it.guid) or (tostring(it.ts) .. "|" .. combined))
+        return {
+            event_key = xid and ("x:" .. xid) or ("rss:" .. common.fnv1a_hex((src.product or "*") .. "|" .. ref)),
+            product = src.product, source_name = src.name,
+            source_url = it.x_status_url or it.link, x_status_id = xid,
+            title = common.clip(it.title ~= "" and it.title or combined, 120),
+            raw_text = combined, announced_ts = it.ts,
+        }
+    end
+
     local function extract_tag(seg, tag)
         local v = seg:match("<" .. tag .. "[^>]->%s*<!%[CDATA%[(.-)%]%]>%s*</" .. tag .. ">")
         if v then return common.trim(v) end
@@ -1064,19 +1096,8 @@ return function(jn, common)
                     }
                 end
             else
-                local combined = it.title == it.desc and it.title or (it.title .. "\n" .. it.desc)
-                local is_x = src.kind == "x_rss"
-                if (not is_x and src.product) or M.looks_like_reset_tweet(combined, is_x) then
-                    local xid = it.x_status_id
-                    local ref = it.link ~= "" and it.link or (it.guid ~= "" and (src.id .. "|" .. it.guid) or (it.pub_raw .. "|" .. combined))
-                    candidates[#candidates + 1] = {
-                        event_key = xid and ("x:" .. xid) or ("rss:" .. common.fnv1a_hex((src.product or "*") .. "|" .. ref)),
-                        product = src.product, source_name = src.name,
-                        source_url = it.x_status_url or it.link, x_status_id = xid,
-                        title = common.clip(it.title ~= "" and it.title or combined, 120),
-                        raw_text = combined, announced_ts = it.ts,
-                    }
-                end
+                local candidate = M.reset_item(src, it)
+                if candidate then candidates[#candidates + 1] = candidate end
             end
         end
 

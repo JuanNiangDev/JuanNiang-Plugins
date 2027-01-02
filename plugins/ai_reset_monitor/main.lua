@@ -32,6 +32,7 @@ local common = load_module("common.lua", jn)
 local store = load_module("store.lua", jn, common)
 local sources = load_module("sources.lua", jn, common)
 local llm_mod = load_module("llm.lua", jn, common)
+local watcher = load_module("watcher.lua", jn, common, sources, store)
 
 local state = {
     running = false,
@@ -364,6 +365,9 @@ local function finish_batch_if_ready(batch)
     state.batches[batch.id] = nil
     state.running = false
 
+    if batch.inbox_key then store.finish_received(batch.inbox_key) end
+    if batch.inbox_key or common.cfg_string("watcher_url", "") ~= "" then watcher.wake() end
+
     if batch.is_manual then
         local gid = batch.manual_target_gid
         if gid and gid > 0 then
@@ -472,6 +476,7 @@ local function is_transient_llm_err(err)
 end
 
 local function finalize_llm_fallback(batch, cand)
+    if batch.inbox_key then return end -- 等待下一次重试，不能把调用失败记作无关
     local fb = llm_mod.deterministic_fallback(cand)
     if fb.is_relevant then
         cand.product = fb.product
@@ -672,13 +677,9 @@ local function process_source_candidates(batch, src, candidates)
 
     local replay_cutoff = replay_mode and (os.time() - batch.replay_hours * 3600) or 0
     local lookback_min = math.max(5, common.cfg_num("lookback_minutes", 60))
-    local max_poll_min = math.max(
-        common.cfg_num("poll_interval_minutes", 60),
-        common.cfg_num("status_poll_interval_minutes", 20)
-    )
     local lookback_sec = lookback_min * 60
     -- 候选淘汰门槛至少覆盖最大轮询间隔 + 15 分钟余量，避免 poll == lookback 时因 30s tick 抖动漏推边界条目
-    local fresh_cutoff_sec = math.max(lookback_min, max_poll_min + 15) * 60
+    local fresh_cutoff_sec = common.fresh_window(src)
     local status_dedup_incident = common.cfg_bool("status_only_start_and_resolved", false)
     local now_ts = os.time()
 
@@ -911,7 +912,8 @@ end
 -- --------------------------------------------------------------------
 -- 发起一轮轮询（scope: "all" | "status" | "x"）
 -- --------------------------------------------------------------------
-start_poll = function(is_manual, scope, trigger_reason)
+local custom_due = {}
+start_poll = function(is_manual, scope, trigger_reason, incoming)
     if not common.cfg_bool("enabled", true) then return end
     scope = scope or "all"
     if state.running then
@@ -963,10 +965,36 @@ start_poll = function(is_manual, scope, trigger_reason)
         if not found_sub then fetch_all = true end
     end
 
-    local src_list, errors = sources.build_source_list(needed, fetch_all, scope)
+    local src_list, errors = {}, {}
+    if not incoming then
+        local list
+        local scheduled = trigger_reason == "schedule"
+        -- 各自到期的来源合并成一批，共享相同 URL 的请求和同轮去重。
+        local read_scope = scope
+        if scheduled and scope == "status" then read_scope = "all" end
+        if scope == "custom" then read_scope = "x" end
+        list, errors = sources.build_source_list(needed, fetch_all, read_scope)
+        local now = os.time()
+        for _, src in ipairs(list) do
+            local include = is_manual or src.mode == "poll"
+            if scheduled and include then
+                if src.minutes then
+                    include = now >= (custom_due[src.id] or 0)
+                    if include then custom_due[src.id] = now + src.minutes * 60 end
+                elseif scope == "custom" then
+                    include = false
+                elseif scope == "status" then
+                    include = src.product and src.product:match("_status$")
+                end
+            end
+            if include then src_list[#src_list + 1] = src end
+        end
+    end
     for _, msg in ipairs(errors) do jn.log.warn("[" .. common.PLUGIN_NAME .. "] " .. msg) end
-    if #src_list == 0 and not is_manual then return end
-    if #src_list == 0 then errors[#errors + 1] = "未配置匹配的信源，请参考插件 README" end
+    if #src_list == 0 and not incoming then
+        if not is_manual then return end
+        errors[#errors + 1] = "未配置匹配的信源，请参考插件 README"
+    end
 
     store.init()
 
@@ -1017,6 +1045,13 @@ start_poll = function(is_manual, scope, trigger_reason)
     state.running = true
     local poll_now = os.time()
     state.started_at = poll_now
+    if incoming then
+        batch.inbox_key = incoming.event_key
+        batch.total_sources, batch.ok_sources, batch.candidate_count = 1, 1, 1
+        enqueue_or_verify_candidate(batch, incoming, math.max(5, common.cfg_num("lookback_minutes", 60)) * 60, poll_now)
+        finish_batch_if_ready(batch)
+        return
+    end
     if not is_manual then
         state.last_poll_ts = poll_now
         if scope == "all" or scope == "status" then
@@ -1031,8 +1066,13 @@ start_poll = function(is_manual, scope, trigger_reason)
     finish_batch_if_ready(batch)
 end
 
+function on_webhook(event)
+    return watcher.receive(event)
+end
+
 function on_http_response(req_id, ctx, result, err)
     if type(ctx) ~= "table" then return end
+    if ctx.stage == "watcher_sync" then return watcher.synced(result, err) end
     local batch = state.batches[ctx.batch_id]
     if not batch or batch.finished then return end
 
@@ -1179,10 +1219,13 @@ local function tick()
     end
     local now = os.time()
 
+    watcher.sync(now)
+    if common.cfg_string("watcher_url", "") ~= "" then watcher.wake() end
+
     -- 1. 手动触发测试开关
     if not common.cfg_bool("manual_trigger", false) then
         state.manual_done = false
-    elseif not state.manual_done and common.cfg_bool("enabled", true) then
+    elseif not state.running and not state.manual_done and common.cfg_bool("enabled", true) then
         state.manual_done = true
         jn.log.info("[" .. common.PLUGIN_NAME .. "] 检测到 manual_trigger 开启，执行诊断抓取...")
         start_poll(true, "all", "manual")
@@ -1199,13 +1242,8 @@ local function tick()
     if common.cfg_bool("enabled", true) then
         local st_due = (st_interval >= 1) and (state.last_status_poll_ts == 0 or (now - state.last_status_poll_ts >= st_interval * 60))
         local x_due = (x_interval >= 1) and (state.last_x_poll_ts == 0 or (now - state.last_x_poll_ts >= x_interval * 60))
-        if st_due and x_due then
-            start_poll(false, "all", "schedule")
-        elseif st_due then
-            start_poll(false, "status", "schedule_status")
-        elseif x_due then
-            start_poll(false, "x", "schedule_x")
-        end
+        local scope = st_due and (x_due and "all" or "status") or (x_due and "x" or "custom")
+        start_poll(false, scope, "schedule")
     end
 
     if jn.timer and jn.timer.after then
@@ -1224,6 +1262,8 @@ function on_timer_response(req_id, ctx, result, err)
     if type(ctx) ~= "table" then return end
     if ctx.action == "tick" then
         tick()
+    elseif ctx.action == "watcher_pump" then
+        watcher.pump(state.running, start_poll)
     elseif ctx.action == "llm_pump" then
         state.llm_pump_scheduled = false
         pump_llm_queue(ctx.waited == true)
